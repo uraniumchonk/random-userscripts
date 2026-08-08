@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     1.56
-// @author      AMANE
+// @version     2.0
+// @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
 // @match       https://mobile.x.com/*
@@ -99,15 +99,22 @@ const TMD = (function () {
     download_max_threads: 2,
     download_max_retries: 2,
     download_throttle_after: 3,
+    download_recover_after: 5,
+    download_timeout_sec: 120,
     bulk_hard_cap: 5000,
     bulk_zip_max_files: 80,
     bulk_zip_max_mb: 400,
-    bulk_scrape_limit: 50
+    bulk_scrape_limit: 50,
+    zip_fetch_concurrency: 6
   };
 
   async function getPositiveInt(key, fallback) {
     let v = parseInt(await GM_getValue(key, fallback), 10);
     return !isNaN(v) && v > 0 ? v : fallback;
+  }
+
+  async function getTimeoutMs() {
+    return (await getPositiveInt('download_timeout_sec', LIMIT_DEFAULTS.download_timeout_sec)) * 1000;
   }
 
   function syndicationToken(id) {
@@ -365,37 +372,51 @@ const TMD = (function () {
       let files = this.buildMediaFiles(medias, info, out, index);
       return {status_id: status_id, user_id: user.screen_name, files: files};
     },
-    fetchSyndication: function (status_id) {
+    fetchSyndication: async function (status_id) {
       let token = syndicationToken(status_id);
       let url = 'https://cdn.syndication.twimg.com/tweet-result?id=' + encodeURIComponent(status_id) +
         '&lang=en&token=' + encodeURIComponent(token);
+      let timeoutMs = await getTimeoutMs();
       return new Promise((resolve, reject) => {
+        let settled = false;
+        let timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error('TWEET_UNAVAILABLE'));
+        }, timeoutMs);
+        const done = (fn, arg) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          fn(arg);
+        };
         GM_xmlhttpRequest({
           method: 'GET',
           url: url,
           // text + manual parse is more reliable than responseType:json across TM/Violentmonkey
           responseType: 'text',
           anonymous: true,
+          timeout: timeoutMs,
           onload: r => {
             if (r.status < 200 || r.status >= 300) {
-              reject(new Error('TWEET_UNAVAILABLE'));
+              done(reject, new Error('TWEET_UNAVAILABLE'));
               return;
             }
             let raw = r.responseText != null ? r.responseText : r.response;
             let data = null;
             try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { data = null; }
             if (!data || typeof data !== 'object' || !Object.keys(data).length) {
-              reject(new Error('TWEET_UNAVAILABLE'));
+              done(reject, new Error('TWEET_UNAVAILABLE'));
               return;
             }
             if (data.__typename === 'TweetTombstone' || data.__typename === 'TweetUnavailable') {
-              reject(new Error('TWEET_UNAVAILABLE'));
+              done(reject, new Error('TWEET_UNAVAILABLE'));
               return;
             }
-            resolve(data);
+            done(resolve, data);
           },
-          onerror: () => reject(new Error('TWEET_UNAVAILABLE')),
-          ontimeout: () => reject(new Error('TWEET_UNAVAILABLE'))
+          onerror: () => done(reject, new Error('TWEET_UNAVAILABLE')),
+          ontimeout: () => done(reject, new Error('TWEET_UNAVAILABLE'))
         });
       });
     },
@@ -616,11 +637,32 @@ const TMD = (function () {
       throttle_input.min = '1';
       throttle_input.title = lang.dialog.download_throttle_after_hint || '';
 
+      let recover_row = $element(limits, 'label', null, null, 'tmd-settings-row');
+      $element(recover_row, 'span', null, lang.dialog.download_recover_after, 'tmd-settings-label');
+      let recover_input = $element(recover_row, 'input', null, await getPositiveInt('download_recover_after', LIMIT_DEFAULTS.download_recover_after), 'tmd-settings-number');
+      recover_input.type = 'number';
+      recover_input.min = '1';
+      recover_input.title = lang.dialog.download_recover_after_hint || '';
+
+      let timeout_row = $element(limits, 'label', null, null, 'tmd-settings-row');
+      $element(timeout_row, 'span', null, lang.dialog.download_timeout_sec, 'tmd-settings-label');
+      let timeout_input = $element(timeout_row, 'input', null, await getPositiveInt('download_timeout_sec', LIMIT_DEFAULTS.download_timeout_sec), 'tmd-settings-number');
+      timeout_input.type = 'number';
+      timeout_input.min = '10';
+      timeout_input.title = lang.dialog.download_timeout_sec_hint || '';
+
       let hard_cap_row = $element(limits, 'label', null, null, 'tmd-settings-row');
       $element(hard_cap_row, 'span', null, lang.dialog.bulk_hard_cap, 'tmd-settings-label');
       let hard_cap_input = $element(hard_cap_row, 'input', null, await getPositiveInt('bulk_hard_cap', LIMIT_DEFAULTS.bulk_hard_cap), 'tmd-settings-number');
       hard_cap_input.type = 'number';
       hard_cap_input.min = '1';
+
+      let zip_conc_row = $element(limits, 'label', null, null, 'tmd-settings-row');
+      $element(zip_conc_row, 'span', null, lang.dialog.zip_fetch_concurrency, 'tmd-settings-label');
+      let zip_conc_input = $element(zip_conc_row, 'input', null, await getPositiveInt('zip_fetch_concurrency', LIMIT_DEFAULTS.zip_fetch_concurrency), 'tmd-settings-number');
+      zip_conc_input.type = 'number';
+      zip_conc_input.min = '1';
+      zip_conc_input.title = lang.dialog.zip_fetch_concurrency_hint || '';
 
       let bulk = $element(dialog, 'div', null, null, 'tmd-settings-section');
       $element(bulk, 'div', null, lang.dialog.bulk_section, 'tmd-settings-field-label');
@@ -732,7 +774,10 @@ const TMD = (function () {
         await savePositive(threads_input, 'download_max_threads');
         await savePositive(retries_input, 'download_max_retries');
         await savePositive(throttle_input, 'download_throttle_after');
+        await savePositive(recover_input, 'download_recover_after');
+        await savePositive(timeout_input, 'download_timeout_sec');
         await savePositive(hard_cap_input, 'bulk_hard_cap');
+        await savePositive(zip_conc_input, 'zip_fetch_concurrency');
         await savePositive(bulk_files_input, 'bulk_zip_max_files');
         await savePositive(bulk_mb_input, 'bulk_zip_max_mb');
         await GM_setValue('bulk_scrape_limit_enabled', bulk_limit_enable_input.checked);
@@ -799,7 +844,22 @@ const TMD = (function () {
         'x-csrf-token': cookies.ct0
       };
       if (cookies.ct0 && cookies.ct0.length === 32) headers['x-guest-token'] = cookies.gt;
-      let tweet_detail = await fetch(url, {headers: headers}).then(result => result.json());
+      let timeoutMs = await getTimeoutMs();
+      let ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      let timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, timeoutMs);
+      let tweet_detail;
+      try {
+        let fetchPromise = fetch(url, ctrl ? {headers: headers, signal: ctrl.signal} : {headers: headers});
+        let result = await Promise.race([
+          fetchPromise,
+          new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT')), timeoutMs))
+        ]);
+        tweet_detail = await result.json();
+      } catch (e) {
+        throw new Error('TWEET_UNAVAILABLE');
+      } finally {
+        clearTimeout(timer);
+      }
       let tweet_result = tweet_detail && tweet_detail.data && tweet_detail.data.tweetResult && tweet_detail.data.tweetResult.result;
       if (!tweet_result) throw new Error('TWEET_UNAVAILABLE');
       if (tweet_result.__typename === 'TweetUnavailable' || tweet_result.__typename === 'TweetTombstone') {
@@ -853,39 +913,59 @@ const TMD = (function () {
       };
       return o.replace(/(YY(YY)?|MMM?|DD|hh|mm|ss|h2|ap)/g, n => ('0' + v[n]).slice(-n.length));
     },
-    fetchBuffer: function (url) {
+    fetchBuffer: async function (url) {
+      let timeoutMs = await getTimeoutMs();
       return new Promise((resolve, reject) => {
+        let settled = false;
+        let timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error('TIMEOUT'));
+        }, timeoutMs);
+        const done = (fn, arg) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          fn(arg);
+        };
         GM_xmlhttpRequest({
           method: 'GET',
           url: url,
           responseType: 'arraybuffer',
+          timeout: timeoutMs,
           onload: r => {
-            if (r.status >= 200 && r.status < 300) resolve(r.response);
-            else reject(new Error('HTTP_' + r.status));
+            if (r.status >= 200 && r.status < 300) done(resolve, r.response);
+            else done(reject, new Error('HTTP_' + r.status));
           },
-          onerror: () => reject(new Error('NETWORK')),
-          ontimeout: () => reject(new Error('TIMEOUT'))
+          onerror: () => done(reject, new Error('NETWORK')),
+          ontimeout: () => done(reject, new Error('TIMEOUT'))
         });
       });
     },
-    saveBlob: function (blob, name) {
+    saveBlob: async function (blob, name) {
+      let timeoutMs = await getTimeoutMs();
       return new Promise((resolve, reject) => {
         let url = URL.createObjectURL(blob);
+        let settled = false;
+        let timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          URL.revokeObjectURL(url);
+          reject(new Error('TIMEOUT'));
+        }, timeoutMs);
+        const finish = (fn, arg) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          URL.revokeObjectURL(url);
+          fn(arg);
+        };
         GM_download({
           url: url,
           name: name,
-          onload: () => {
-            URL.revokeObjectURL(url);
-            resolve();
-          },
-          onerror: result => {
-            URL.revokeObjectURL(url);
-            reject(result || new Error('DOWNLOAD_FAILED'));
-          },
-          ontimeout: result => {
-            URL.revokeObjectURL(url);
-            reject(result || new Error('TIMEOUT'));
-          }
+          onload: () => finish(resolve),
+          onerror: result => finish(reject, result || new Error('DOWNLOAD_FAILED')),
+          ontimeout: result => finish(reject, result || new Error('TIMEOUT'))
         });
       });
     },
@@ -1385,6 +1465,7 @@ const TMD = (function () {
         downloadLoose: async function (targets) {
           let done = 0;
           let failed = 0;
+          let timeoutSec = await getPositiveInt('download_timeout_sec', LIMIT_DEFAULTS.download_timeout_sec);
           for (let i = 0; i < targets.length; i++) {
             if (abort) break;
             let status_id = targets[i];
@@ -1394,21 +1475,35 @@ const TMD = (function () {
               .replace('{failed}', String(failed)));
             try {
               let resolved = await TMD.resolveTweetMedia(status_id);
+              let fileCount = resolved.files.length;
+              if (!fileCount) throw new Error('MEDIA_NOT_FOUND');
               let ok = await new Promise(resolve => {
-                let left = resolved.files.length;
+                let left = fileCount;
                 let success = true;
+                let settled = false;
+                let timer = setTimeout(() => {
+                  if (settled) return;
+                  settled = true;
+                  resolve(false);
+                }, timeoutSec * 1000 * Math.max(1, fileCount));
+                const finish = (value) => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(timer);
+                  resolve(value);
+                };
                 resolved.files.forEach(file => {
                   TMD.downloader.add({
                     url: file.url,
                     name: file.name,
                     onload: () => {
                       left -= 1;
-                      if (left === 0) resolve(success);
+                      if (left === 0) finish(success);
                     },
                     onerror: () => {
                       success = false;
                       left -= 1;
-                      if (left === 0) resolve(false);
+                      if (left === 0) finish(false);
                     }
                   });
                 });
@@ -1435,6 +1530,7 @@ const TMD = (function () {
           let maxFiles = opts.maxFiles || LIMIT_DEFAULTS.bulk_zip_max_files;
           let maxMb = opts.maxMb || LIMIT_DEFAULTS.bulk_zip_max_mb;
           let maxBytes = maxMb * 1024 * 1024;
+          let concurrency = await getPositiveInt('zip_fetch_concurrency', LIMIT_DEFAULTS.zip_fetch_concurrency);
           let stamp = TMD.formatDate(new Date().toISOString(), 'YYYYMMDD-hhmmss', true);
           let user = mediaPageUser();
           let zip = new JSZip();
@@ -1446,6 +1542,9 @@ const TMD = (function () {
           let packed = 0;
           let done = 0;
           let failed = 0;
+          // Photos/videos are already compressed - STORE skips useless DEFLATE CPU work.
+          const ZIP_FILE_OPTS = {compression: 'STORE'};
+          const ZIP_GEN_OPTS = {type: 'blob', compression: 'STORE', streamFiles: false};
 
           const uniqueName = (name) => {
             let base = String(name || 'file').replace(/^\/+/, '');
@@ -1479,9 +1578,9 @@ const TMD = (function () {
               .replace('{pct}', '0')
               .replace('{files}', fileCount));
             let lastPct = -1;
-            let blob = await zip.generateAsync({type: 'blob', streamFiles: true}, meta => {
+            let blob = await zip.generateAsync(ZIP_GEN_OPTS, meta => {
               let pct = meta && typeof meta.percent === 'number' ? Math.floor(meta.percent) : 0;
-              if (pct === lastPct) return;
+              if (pct === lastPct || pct % 5 !== 0) return;
               lastPct = pct;
               setStatus(lang.bulk.zipping
                 .replace('{n}', partNum)
@@ -1490,9 +1589,7 @@ const TMD = (function () {
             });
             setStatus(lang.bulk.zip_saving.replace('{n}', partNum));
             await TMD.saveBlob(blob, name);
-            for (let j = 0; j < toMark.length; j++) {
-              await TMD.markDownloaded(toMark[j]);
-            }
+            await Promise.all(toMark.map(id => TMD.markDownloaded(id)));
             done += toMark.length;
             pendingIds = [];
             part += 1;
@@ -1502,52 +1599,65 @@ const TMD = (function () {
             usedNames = new Set();
           };
 
-          for (let i = 0; i < targets.length; i++) {
+          const fetchOne = async (status_id) => {
+            let resolved = await TMD.resolveTweetMedia(status_id);
+            let buffers = await Promise.all(resolved.files.map(async (file) => {
+              let buf = await TMD.fetchBuffer(file.url);
+              return {
+                origName: file.name,
+                data: buf,
+                size: buf.byteLength || 0
+              };
+            }));
+            return {status_id: status_id, buffers: buffers};
+          };
+
+          for (let i = 0; i < targets.length; ) {
             if (abort) break;
-            let status_id = targets[i];
-            setStatus(lang.bulk.downloading
+            let batch = [];
+            while (batch.length < concurrency && i < targets.length) {
+              batch.push(targets[i++]);
+            }
+            setStatus(lang.bulk.fetching
               .replace('{done}', String(packed))
               .replace('{total}', String(targets.length))
+              .replace('{file}', String(Math.min(packed + batch.length, targets.length)))
+              .replace('{files}', String(targets.length))
               .replace('{failed}', String(failed)));
-            try {
-              setStatus(lang.bulk.resolving
-                .replace('{done}', String(packed))
-                .replace('{total}', String(targets.length))
-                .replace('{id}', status_id));
-              let resolved = await TMD.resolveTweetMedia(status_id);
-              let buffers = [];
-              for (let f = 0; f < resolved.files.length; f++) {
-                setStatus(lang.bulk.fetching
-                  .replace('{done}', String(packed))
-                  .replace('{total}', String(targets.length))
-                  .replace('{file}', String(f + 1))
-                  .replace('{files}', String(resolved.files.length))
-                  .replace('{failed}', String(failed)));
-                let buf = await TMD.fetchBuffer(resolved.files[f].url);
-                buffers.push({
-                  origName: resolved.files[f].name,
-                  data: buf,
-                  size: buf.byteLength || 0
-                });
+            let results = await Promise.all(batch.map(async (status_id) => {
+              try {
+                return await fetchOne(status_id);
+              } catch (e) {
+                console.warn('[TMD] bulk zip', status_id, e);
+                return {status_id: status_id, error: e};
               }
-              let addSize = buffers.reduce((s, b) => s + b.size, 0);
-              if (chunk && zipFiles > 0 && (zipFiles + buffers.length > maxFiles || zipBytes + addSize > maxBytes)) {
+            }));
+            for (let r = 0; r < results.length; r++) {
+              if (abort) break;
+              let item = results[r];
+              if (item.error || !item.buffers || !item.buffers.length) {
+                failed += 1;
+                continue;
+              }
+              let addSize = item.buffers.reduce((s, b) => s + b.size, 0);
+              if (chunk && zipFiles > 0 && (zipFiles + item.buffers.length > maxFiles || zipBytes + addSize > maxBytes)) {
                 await flushZip();
               }
-              buffers.forEach(b => {
-                zip.file(uniqueName(b.origName), b.data);
+              item.buffers.forEach(b => {
+                zip.file(uniqueName(b.origName), b.data, ZIP_FILE_OPTS);
                 zipFiles += 1;
                 zipBytes += b.size;
               });
-              pendingIds.push(status_id);
+              pendingIds.push(item.status_id);
               packed += 1;
               if (chunk && (zipFiles >= maxFiles || zipBytes >= maxBytes)) {
                 await flushZip();
               }
-            } catch (e) {
-              failed += 1;
-              console.warn('[TMD] bulk zip', status_id, e);
             }
+            setStatus(lang.bulk.downloading
+              .replace('{done}', String(packed))
+              .replace('{total}', String(targets.length))
+              .replace('{failed}', String(failed)));
           }
           if (zipFiles > 0) await flushZip();
           setStatus((abort ? lang.bulk.stopped : lang.bulk.done)
@@ -1561,61 +1671,99 @@ const TMD = (function () {
       let max_thread = LIMIT_DEFAULTS.download_max_threads;
       let configured_max_thread = LIMIT_DEFAULTS.download_max_threads;
       let retry = 0;
+      let success_streak = 0;
       let max_retry = LIMIT_DEFAULTS.download_max_retries;
       let throttle_after = LIMIT_DEFAULTS.download_throttle_after;
+      let recover_after = LIMIT_DEFAULTS.download_recover_after;
+      let download_timeout_ms = LIMIT_DEFAULTS.download_timeout_sec * 1000;
       let failed = 0, notifier, has_failed = false;
       return {
         refreshLimits: async function () {
           configured_max_thread = await getPositiveInt('download_max_threads', LIMIT_DEFAULTS.download_max_threads);
           max_retry = await getPositiveInt('download_max_retries', LIMIT_DEFAULTS.download_max_retries);
           throttle_after = await getPositiveInt('download_throttle_after', LIMIT_DEFAULTS.download_throttle_after);
+          recover_after = await getPositiveInt('download_recover_after', LIMIT_DEFAULTS.download_recover_after);
+          download_timeout_ms = await getTimeoutMs();
           max_thread = retry >= throttle_after ? 1 : configured_max_thread;
+        },
+        pump: function () {
+          while (thread < max_thread && tasks.length > 0) {
+            thread += 1;
+            this.next();
+          }
+          this.update();
         },
         add: function (task) {
           tasks.push(task);
-          if (thread < max_thread) {
-            thread += 1;
-            this.next();
-          } else this.update();
+          this.pump();
         },
         next: async function () {
           let task = tasks.shift();
+          if (!task) {
+            thread -= 1;
+            this.update();
+            return;
+          }
           await this.start(task);
-          if (tasks.length > 0 && thread <= max_thread) this.next();
-          else thread -= 1;
-          this.update();
+          if (tasks.length > 0) {
+            // If concurrency was restored mid-run, fill spare worker slots first.
+            this.pump();
+            this.next();
+          } else {
+            thread -= 1;
+            this.pump();
+          }
         },
         start: function (task) {
           this.update();
           return new Promise(resolve => {
+            let settled = false;
+            let timer = setTimeout(() => {
+              finish(() => this.retry(task, {details: {current: 'TIMEOUT'}}));
+            }, download_timeout_ms);
+            const finish = (fn) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              try { fn(); } catch (e) { console.warn('[TMD] download finish', e); }
+              resolve();
+            };
             GM_download({
               url: task.url,
               name: task.name,
               onload: result => {
-                task.onload();
-                resolve();
+                finish(() => {
+                  success_streak += 1;
+                  if (retry > 0) retry -= 1;
+                  if (success_streak >= recover_after && max_thread < configured_max_thread) {
+                    max_thread = configured_max_thread;
+                    success_streak = 0;
+                  }
+                  task.onload();
+                });
               },
               onerror: result => {
-                this.retry(task, result);
-                resolve();
+                finish(() => this.retry(task, result));
               },
               ontimeout: result => {
-                this.retry(task, result);
-                resolve();
+                finish(() => this.retry(task, result));
               }
             });
           });
         },
         retry: function (task, result) {
           retry += 1;
-          if (retry === throttle_after) max_thread = 1;
-          if (task.retry && task.retry >= max_retry ||
-              result.details && result.details.current === 'USER_CANCELED') {
+          success_streak = 0;
+          if (retry >= throttle_after) max_thread = 1;
+          let canceled = result && result.details && result.details.current === 'USER_CANCELED';
+          if (canceled || (task.retry || 0) >= max_retry) {
             task.onerror(result);
             failed += 1;
           } else {
-            if (max_thread === 1) task.retry = (task.retry || 0) + 1;
-            this.add(task);
+            task.retry = (task.retry || 0) + 1;
+            // Re-queue only - current worker will pick it up after start() resolves.
+            tasks.push(task);
+            this.update();
           }
         },
         update: function() {
@@ -1651,7 +1799,7 @@ const TMD = (function () {
         download: 'Download', completed: 'Download Completed', settings: 'Settings',
         dialog: {
           title: 'Download Settings', save: 'Save', save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', show_sensitive: 'Always show sensitive content', pattern: 'File Name Pattern',
-          limits_section: 'Download limits', download_max_threads: 'Concurrent downloads', download_max_retries: 'Retries per file', download_throttle_after: 'Slow down after N errors', download_throttle_after_hint: 'After this many download errors, concurrency drops to 1.', bulk_hard_cap: 'Max items per bulk run',
+          limits_section: 'Download limits', download_max_threads: 'Concurrent downloads', download_max_retries: 'Retries per file', download_throttle_after: 'Slow down after N errors', download_throttle_after_hint: 'After this many download errors, concurrency drops to 1.', download_recover_after: 'Restore speed after N successes', download_recover_after_hint: 'After this many successful downloads in a row, concurrency returns to normal.', download_timeout_sec: 'Download timeout (seconds)', download_timeout_sec_hint: 'Give up on a hung download/fetch after this many seconds so the bulk run can continue.', bulk_hard_cap: 'Max items per bulk run', zip_fetch_concurrency: 'ZIP fetch concurrency', zip_fetch_concurrency_hint: 'How many tweets to resolve/fetch in parallel while building ZIPs. Higher is faster; too high may rate-limit.',
           bulk_section: 'Bulk media page', bulk_zip: 'Download as ZIP', bulk_zip_chunk: 'Split ZIP into chunks', bulk_zip_unchunked_warn: 'One large ZIP can freeze or crash the tab on big accounts.', bulk_zip_max_files: 'Max files per ZIP', bulk_zip_max_mb: 'Max MB per ZIP', bulk_scrape_limit_enabled: 'Limit scrape count', bulk_scrape_limit: 'Scrape limit', bulk_redownload: 'Also re-download already completed', bulk_manual_scroll: 'I\'ll scroll myself'
         },
         bulk: {
