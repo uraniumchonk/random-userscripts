@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     2.0
+// @version     2.01
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
@@ -15,7 +15,6 @@
 // @connect     video.twimg.com
 // @connect     pbs.twimg.com
 // @connect     twimg.com
-// @require     https://cdnjs.cloudflare.com/ajax/libs/jszip/3.9.1/jszip.min.js
 // @compatible  Chrome
 // @compatible  Firefox
 // @compatible  Helium
@@ -105,8 +104,122 @@ const TMD = (function () {
     bulk_zip_max_files: 80,
     bulk_zip_max_mb: 400,
     bulk_scrape_limit: 50,
-    zip_fetch_concurrency: 6
+    zip_fetch_concurrency: 4
   };
+
+  // STORE-only ZIP: one preallocated buffer, no deflate, no per-file realloc copies.
+  const CRC_TABLE = (() => {
+    let table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      table[i] = c >>> 0;
+    }
+    return table;
+  })();
+
+  function crc32Bytes(u8) {
+    let c = 0xFFFFFFFF;
+    let table = CRC_TABLE;
+    for (let i = 0; i < u8.length; i++) c = table[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  async function buildStoreZip(entries, onProgress) {
+    let encoder = new TextEncoder();
+    let n = entries.length;
+    let meta = new Array(n);
+    let total = 22;
+
+    for (let i = 0; i < n; i++) {
+      let data = entries[i].data instanceof Uint8Array
+        ? entries[i].data
+        : new Uint8Array(entries[i].data);
+      let nameBytes = encoder.encode(entries[i].name);
+      let crc = typeof entries[i].crc === 'number' ? entries[i].crc : crc32Bytes(data);
+      meta[i] = {nameBytes: nameBytes, data: data, crc: crc, size: data.length};
+      total += 30 + nameBytes.length + data.length + 46 + nameBytes.length;
+    }
+
+    let out = new Uint8Array(total);
+    let dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    let now = new Date();
+    let dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xFFFF;
+    let dosDate = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xFFFF;
+    let offset = 0;
+    let localOffsets = new Uint32Array(n);
+
+    for (let i = 0; i < n; i++) {
+      let m = meta[i];
+      localOffsets[i] = offset;
+      dv.setUint32(offset, 0x04034b50, true); offset += 4;
+      dv.setUint16(offset, 20, true); offset += 2;
+      dv.setUint16(offset, 0, true); offset += 2;
+      dv.setUint16(offset, 0, true); offset += 2; // STORE
+      dv.setUint16(offset, dosTime, true); offset += 2;
+      dv.setUint16(offset, dosDate, true); offset += 2;
+      dv.setUint32(offset, m.crc, true); offset += 4;
+      dv.setUint32(offset, m.size, true); offset += 4;
+      dv.setUint32(offset, m.size, true); offset += 4;
+      dv.setUint16(offset, m.nameBytes.length, true); offset += 2;
+      dv.setUint16(offset, 0, true); offset += 2;
+      out.set(m.nameBytes, offset); offset += m.nameBytes.length;
+      out.set(m.data, offset); offset += m.size;
+      if (onProgress && ((i & 31) === 0 || i === n - 1)) {
+        onProgress(Math.floor(((i + 1) / n) * 90));
+        await sleep(0);
+      }
+    }
+
+    let centralStart = offset;
+    for (let i = 0; i < n; i++) {
+      let m = meta[i];
+      dv.setUint32(offset, 0x02014b50, true); offset += 4;
+      dv.setUint16(offset, 20, true); offset += 2;
+      dv.setUint16(offset, 20, true); offset += 2;
+      dv.setUint16(offset, 0, true); offset += 2;
+      dv.setUint16(offset, 0, true); offset += 2;
+      dv.setUint16(offset, dosTime, true); offset += 2;
+      dv.setUint16(offset, dosDate, true); offset += 2;
+      dv.setUint32(offset, m.crc, true); offset += 4;
+      dv.setUint32(offset, m.size, true); offset += 4;
+      dv.setUint32(offset, m.size, true); offset += 4;
+      dv.setUint16(offset, m.nameBytes.length, true); offset += 2;
+      dv.setUint16(offset, 0, true); offset += 2;
+      dv.setUint16(offset, 0, true); offset += 2;
+      dv.setUint16(offset, 0, true); offset += 2;
+      dv.setUint16(offset, 0, true); offset += 2;
+      dv.setUint32(offset, 0, true); offset += 4;
+      dv.setUint32(offset, localOffsets[i], true); offset += 4;
+      out.set(m.nameBytes, offset); offset += m.nameBytes.length;
+    }
+
+    let centralSize = offset - centralStart;
+    dv.setUint32(offset, 0x06054b50, true); offset += 4;
+    dv.setUint16(offset, 0, true); offset += 2;
+    dv.setUint16(offset, 0, true); offset += 2;
+    dv.setUint16(offset, n, true); offset += 2;
+    dv.setUint16(offset, n, true); offset += 2;
+    dv.setUint32(offset, centralSize, true); offset += 4;
+    dv.setUint32(offset, centralStart, true); offset += 4;
+    dv.setUint16(offset, 0, true);
+    if (onProgress) onProgress(100);
+    return out;
+  }
+
+  function isRetryableError(err, attempt) {
+    let m = String(err && err.message || err || '');
+    if (/TIMEOUT|NETWORK|HTTP_429|HTTP_408|HTTP_5\d\d/i.test(m)) return true;
+    // GraphQL rate-limits often look like unavailable - retry once only.
+    if (m === 'TWEET_UNAVAILABLE') return (attempt || 0) < 1;
+    return false;
+  }
+
+  // Soft/rate-limit failures to re-queue forever in persist mode (not deleted/missing).
+  function isPersistRequeueError(err) {
+    let m = String(err && err.message || err || '');
+    return /TIMEOUT|NETWORK|HTTP_429|HTTP_408|HTTP_5\d\d/i.test(m);
+  }
 
   async function getPositiveInt(key, fallback) {
     let v = parseInt(await GM_getValue(key, fallback), 10);
@@ -664,6 +777,15 @@ const TMD = (function () {
       zip_conc_input.min = '1';
       zip_conc_input.title = lang.dialog.zip_fetch_concurrency_hint || '';
 
+      let persist_row = $element(limits, 'label', null, null, 'tmd-settings-row');
+      $element(persist_row, 'span', null, lang.dialog.bulk_persist_retry, 'tmd-settings-label');
+      let persist_input = $element(persist_row, 'input', null, 'checkbox', 'tmd-switch');
+      persist_input.checked = await GM_getValue('bulk_persist_retry', true);
+      persist_input.title = lang.dialog.bulk_persist_retry_hint || '';
+      persist_input.onchange = () => {
+        GM_setValue('bulk_persist_retry', persist_input.checked);
+      };
+
       let bulk = $element(dialog, 'div', null, null, 'tmd-settings-section');
       $element(bulk, 'div', null, lang.dialog.bulk_section, 'tmd-settings-field-label');
 
@@ -778,6 +900,7 @@ const TMD = (function () {
         await savePositive(timeout_input, 'download_timeout_sec');
         await savePositive(hard_cap_input, 'bulk_hard_cap');
         await savePositive(zip_conc_input, 'zip_fetch_concurrency');
+        await GM_setValue('bulk_persist_retry', persist_input.checked);
         await savePositive(bulk_files_input, 'bulk_zip_max_files');
         await savePositive(bulk_mb_input, 'bulk_zip_max_mb');
         await GM_setValue('bulk_scrape_limit_enabled', bulk_limit_enable_input.checked);
@@ -1465,58 +1588,78 @@ const TMD = (function () {
         downloadLoose: async function (targets) {
           let done = 0;
           let failed = 0;
+          let persist = await GM_getValue('bulk_persist_retry', true);
           let timeoutSec = await getPositiveInt('download_timeout_sec', LIMIT_DEFAULTS.download_timeout_sec);
-          for (let i = 0; i < targets.length; i++) {
-            if (abort) break;
-            let status_id = targets[i];
-            setStatus(lang.bulk.downloading
-              .replace('{done}', String(done))
-              .replace('{total}', String(targets.length))
-              .replace('{failed}', String(failed)));
-            try {
-              let resolved = await TMD.resolveTweetMedia(status_id);
-              let fileCount = resolved.files.length;
-              if (!fileCount) throw new Error('MEDIA_NOT_FOUND');
-              let ok = await new Promise(resolve => {
-                let left = fileCount;
-                let success = true;
-                let settled = false;
-                let timer = setTimeout(() => {
-                  if (settled) return;
-                  settled = true;
-                  resolve(false);
-                }, timeoutSec * 1000 * Math.max(1, fileCount));
-                const finish = (value) => {
-                  if (settled) return;
-                  settled = true;
-                  clearTimeout(timer);
-                  resolve(value);
-                };
-                resolved.files.forEach(file => {
-                  TMD.downloader.add({
-                    url: file.url,
-                    name: file.name,
-                    onload: () => {
-                      left -= 1;
-                      if (left === 0) finish(success);
-                    },
-                    onerror: () => {
-                      success = false;
-                      left -= 1;
-                      if (left === 0) finish(false);
-                    }
+          let queue = targets.slice();
+          let round = 0;
+          while (queue.length && !abort) {
+            round += 1;
+            let nextQueue = [];
+            for (let i = 0; i < queue.length; i++) {
+              if (abort) break;
+              let status_id = queue[i];
+              setStatus(lang.bulk.downloading
+                .replace('{done}', String(done))
+                .replace('{total}', String(targets.length))
+                .replace('{failed}', String(failed))
+                + (nextQueue.length || (persist && queue.length - i > 0)
+                  ? ' - ' + (lang.bulk.retrying || '{n} to retry').replace('{n}', String(nextQueue.length + (queue.length - i - 1)))
+                  : ''));
+              try {
+                let resolved = await TMD.resolveTweetMedia(status_id);
+                let fileCount = resolved.files.length;
+                if (!fileCount) throw new Error('MEDIA_NOT_FOUND');
+                let ok = await new Promise(resolve => {
+                  let left = fileCount;
+                  let success = true;
+                  let settled = false;
+                  let timer = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    resolve(false);
+                  }, timeoutSec * 1000 * Math.max(1, fileCount));
+                  const finish = (value) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(value);
+                  };
+                  resolved.files.forEach(file => {
+                    TMD.downloader.add({
+                      url: file.url,
+                      name: file.name,
+                      onload: () => {
+                        left -= 1;
+                        if (left === 0) finish(success);
+                      },
+                      onerror: () => {
+                        success = false;
+                        left -= 1;
+                        if (left === 0) finish(false);
+                      }
+                    });
                   });
                 });
-              });
-              if (ok) {
-                await TMD.markDownloaded(status_id);
-                done += 1;
-              } else {
-                failed += 1;
+                if (ok) {
+                  await TMD.markDownloaded(status_id);
+                  done += 1;
+                } else if (persist) {
+                  nextQueue.push(status_id);
+                } else {
+                  failed += 1;
+                }
+              } catch (e) {
+                console.warn('[TMD] bulk loose', status_id, e);
+                if (persist && isPersistRequeueError(e)) nextQueue.push(status_id);
+                else failed += 1;
               }
-            } catch (e) {
-              failed += 1;
-              console.warn('[TMD] bulk loose', status_id, e);
+            }
+            queue = nextQueue;
+            if (queue.length && persist && !abort) {
+              let cool = Math.min(60000, 4000 * Math.min(round, 10));
+              setStatus((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(cool / 1000)))
+                + ' - ' + (lang.bulk.retrying || '{n} to retry').replace('{n}', String(queue.length)));
+              await sleep(cool);
             }
           }
           setStatus((abort ? lang.bulk.stopped : lang.bulk.done)
@@ -1524,16 +1667,19 @@ const TMD = (function () {
             .replace('{failed}', String(failed)));
         },
         downloadZip: async function (targets, opts) {
-          if (typeof JSZip === 'undefined') throw new Error('JSZIP_MISSING');
           opts = opts || readRunOptions();
           let chunk = !!opts.chunk;
           let maxFiles = opts.maxFiles || LIMIT_DEFAULTS.bulk_zip_max_files;
           let maxMb = opts.maxMb || LIMIT_DEFAULTS.bulk_zip_max_mb;
           let maxBytes = maxMb * 1024 * 1024;
-          let concurrency = await getPositiveInt('zip_fetch_concurrency', LIMIT_DEFAULTS.zip_fetch_concurrency);
+          let configuredConc = await getPositiveInt('zip_fetch_concurrency', LIMIT_DEFAULTS.zip_fetch_concurrency);
+          let activeConc = configuredConc;
+          let maxRetry = await getPositiveInt('download_max_retries', LIMIT_DEFAULTS.download_max_retries);
+          let recoverAfter = await getPositiveInt('download_recover_after', LIMIT_DEFAULTS.download_recover_after);
+          let persist = await GM_getValue('bulk_persist_retry', true);
           let stamp = TMD.formatDate(new Date().toISOString(), 'YYYYMMDD-hhmmss', true);
           let user = mediaPageUser();
-          let zip = new JSZip();
+          let entries = [];
           let zipFiles = 0;
           let zipBytes = 0;
           let part = 1;
@@ -1542,9 +1688,9 @@ const TMD = (function () {
           let packed = 0;
           let done = 0;
           let failed = 0;
-          // Photos/videos are already compressed - STORE skips useless DEFLATE CPU work.
-          const ZIP_FILE_OPTS = {compression: 'STORE'};
-          const ZIP_GEN_OPTS = {type: 'blob', compression: 'STORE', streamFiles: false};
+          let errStreak = 0;
+          let okStreak = 0;
+          let round = 0;
 
           const uniqueName = (name) => {
             let base = String(name || 'file').replace(/^\/+/, '');
@@ -1568,19 +1714,19 @@ const TMD = (function () {
           const flushZip = async () => {
             if (zipFiles === 0) return;
             let toMark = pendingIds.slice();
+            let toPack = entries;
             let name = chunk
               ? user + '_media_' + stamp + '_part' + part + '.zip'
               : user + '_media_' + stamp + '.zip';
             let partNum = String(part);
-            let fileCount = String(zipFiles);
+            let fileCount = String(toPack.length);
             setStatus(lang.bulk.zipping
               .replace('{n}', partNum)
               .replace('{pct}', '0')
               .replace('{files}', fileCount));
             let lastPct = -1;
-            let blob = await zip.generateAsync(ZIP_GEN_OPTS, meta => {
-              let pct = meta && typeof meta.percent === 'number' ? Math.floor(meta.percent) : 0;
-              if (pct === lastPct || pct % 5 !== 0) return;
+            let bytes = await buildStoreZip(toPack, pct => {
+              if (pct === lastPct) return;
               lastPct = pct;
               setStatus(lang.bulk.zipping
                 .replace('{n}', partNum)
@@ -1588,76 +1734,155 @@ const TMD = (function () {
                 .replace('{files}', fileCount));
             });
             setStatus(lang.bulk.zip_saving.replace('{n}', partNum));
-            await TMD.saveBlob(blob, name);
+            await TMD.saveBlob(new Blob([bytes], {type: 'application/zip'}), name);
             await Promise.all(toMark.map(id => TMD.markDownloaded(id)));
             done += toMark.length;
             pendingIds = [];
             part += 1;
-            zip = new JSZip();
+            entries = [];
             zipFiles = 0;
             zipBytes = 0;
             usedNames = new Set();
           };
 
-          const fetchOne = async (status_id) => {
-            let resolved = await TMD.resolveTweetMedia(status_id);
-            let buffers = await Promise.all(resolved.files.map(async (file) => {
-              let buf = await TMD.fetchBuffer(file.url);
-              return {
-                origName: file.name,
-                data: buf,
-                size: buf.byteLength || 0
-              };
-            }));
-            return {status_id: status_id, buffers: buffers};
+          const progress = (extra, left) => {
+            let base = lang.bulk.downloading
+              .replace('{done}', String(packed))
+              .replace('{total}', String(targets.length))
+              .replace('{failed}', String(failed));
+            if (left > 0) {
+              base += ' - ' + (lang.bulk.retrying || '{n} to retry').replace('{n}', String(left));
+            }
+            setStatus(extra ? (base + ' - ' + extra) : base);
           };
 
-          for (let i = 0; i < targets.length; ) {
-            if (abort) break;
-            let batch = [];
-            while (batch.length < concurrency && i < targets.length) {
-              batch.push(targets[i++]);
-            }
-            setStatus(lang.bulk.fetching
-              .replace('{done}', String(packed))
-              .replace('{total}', String(targets.length))
-              .replace('{file}', String(Math.min(packed + batch.length, targets.length)))
-              .replace('{files}', String(targets.length))
-              .replace('{failed}', String(failed)));
-            let results = await Promise.all(batch.map(async (status_id) => {
+          const fetchBufferRetry = async (url) => {
+            let lastErr = null;
+            for (let attempt = 0; attempt <= maxRetry; attempt++) {
+              if (abort) throw new Error('ABORTED');
               try {
-                return await fetchOne(status_id);
+                if (attempt > 0) {
+                  let wait = Math.min(12000, 1000 * Math.pow(2, attempt - 1));
+                  progress((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(wait / 1000))));
+                  await sleep(wait);
+                }
+                return await TMD.fetchBuffer(url);
               } catch (e) {
-                console.warn('[TMD] bulk zip', status_id, e);
-                return {status_id: status_id, error: e};
-              }
-            }));
-            for (let r = 0; r < results.length; r++) {
-              if (abort) break;
-              let item = results[r];
-              if (item.error || !item.buffers || !item.buffers.length) {
-                failed += 1;
-                continue;
-              }
-              let addSize = item.buffers.reduce((s, b) => s + b.size, 0);
-              if (chunk && zipFiles > 0 && (zipFiles + item.buffers.length > maxFiles || zipBytes + addSize > maxBytes)) {
-                await flushZip();
-              }
-              item.buffers.forEach(b => {
-                zip.file(uniqueName(b.origName), b.data, ZIP_FILE_OPTS);
-                zipFiles += 1;
-                zipBytes += b.size;
-              });
-              pendingIds.push(item.status_id);
-              packed += 1;
-              if (chunk && (zipFiles >= maxFiles || zipBytes >= maxBytes)) {
-                await flushZip();
+                lastErr = e;
+                if (!isRetryableError(e, attempt) || attempt >= maxRetry) throw e;
               }
             }
-            setStatus(lang.bulk.downloading
-              .replace('{done}', String(packed))
-              .replace('{total}', String(targets.length))
-              .replace('{failed}', String(failed)));
+            throw lastErr;
+          };
+
+          const fetchOne = async (status_id) => {
+            let lastErr = null;
+            for (let attempt = 0; attempt <= maxRetry; attempt++) {
+              if (abort) throw new Error('ABORTED');
+              try {
+                if (attempt > 0) {
+                  let wait = Math.min(15000, 1500 * Math.pow(2, attempt - 1));
+                  progress((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(wait / 1000))));
+                  await sleep(wait);
+                }
+                let resolved = await TMD.resolveTweetMedia(status_id);
+                let buffers = await Promise.all(resolved.files.map(async (file) => {
+                  let buf = await fetchBufferRetry(file.url);
+                  let data = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+                  return {
+                    origName: file.name,
+                    data: data,
+                    size: data.byteLength || 0,
+                    crc: crc32Bytes(data)
+                  };
+                }));
+                return {status_id: status_id, buffers: buffers};
+              } catch (e) {
+                lastErr = e;
+                if (!isRetryableError(e, attempt) || attempt >= maxRetry) throw e;
+              }
+            }
+            throw lastErr;
+          };
+
+          let queue = targets.slice();
+          while (queue.length && !abort) {
+            round += 1;
+            let nextQueue = [];
+            let i = 0;
+            while (i < queue.length && !abort) {
+              let batch = [];
+              while (batch.length < activeConc && i < queue.length) {
+                batch.push(queue[i++]);
+              }
+              let left = (queue.length - i) + nextQueue.length;
+              progress(activeConc < configuredConc ? ('slow mode x' + activeConc) : '', left);
+              let results = await Promise.all(batch.map(async (status_id) => {
+                try {
+                  return await fetchOne(status_id);
+                } catch (e) {
+                  console.warn('[TMD] bulk zip', status_id, e);
+                  return {status_id: status_id, error: e};
+                }
+              }));
+              let batchFail = 0;
+              let batchOk = 0;
+              for (let r = 0; r < results.length; r++) {
+                if (abort) break;
+                let item = results[r];
+                if (item.error || !item.buffers || !item.buffers.length) {
+                  batchFail += 1;
+                  let err = item.error || new Error('MEDIA_NOT_FOUND');
+                  // Persist: keep soft/rate-limit failures for later rounds. Skip deleted/missing.
+                  if (persist && isPersistRequeueError(err)) nextQueue.push(item.status_id);
+                  else failed += 1;
+                  continue;
+                }
+                batchOk += 1;
+                let addSize = item.buffers.reduce((s, b) => s + b.size, 0);
+                if (chunk && zipFiles > 0 && (zipFiles + item.buffers.length > maxFiles || zipBytes + addSize > maxBytes)) {
+                  await flushZip();
+                }
+                item.buffers.forEach(b => {
+                  entries.push({
+                    name: uniqueName(b.origName),
+                    data: b.data,
+                    crc: b.crc
+                  });
+                  zipFiles += 1;
+                  zipBytes += b.size;
+                });
+                pendingIds.push(item.status_id);
+                packed += 1;
+                if (chunk && (zipFiles >= maxFiles || zipBytes >= maxBytes)) {
+                  await flushZip();
+                }
+              }
+              if (batchFail > 0) {
+                errStreak += batchFail;
+                okStreak = 0;
+                activeConc = 1;
+                let cool = Math.min(20000, 2000 + errStreak * 750);
+                progress((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(cool / 1000))), nextQueue.length + (queue.length - i));
+                await sleep(cool);
+              } else if (batchOk > 0) {
+                errStreak = 0;
+                okStreak += batchOk;
+                if (okStreak >= recoverAfter && activeConc < configuredConc) {
+                  activeConc = Math.min(configuredConc, activeConc + 1);
+                  okStreak = 0;
+                }
+              }
+            }
+            queue = nextQueue;
+            if (queue.length && persist && !abort) {
+              let cool = Math.min(60000, 5000 * Math.min(round, 10));
+              progress((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(cool / 1000))), queue.length);
+              await sleep(cool);
+              activeConc = 1;
+            } else if (!persist) {
+              break;
+            }
           }
           if (zipFiles > 0) await flushZip();
           setStatus((abort ? lang.bulk.stopped : lang.bulk.done)
@@ -1799,8 +2024,8 @@ const TMD = (function () {
         download: 'Download', completed: 'Download Completed', settings: 'Settings',
         dialog: {
           title: 'Download Settings', save: 'Save', save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', show_sensitive: 'Always show sensitive content', pattern: 'File Name Pattern',
-          limits_section: 'Download limits', download_max_threads: 'Concurrent downloads', download_max_retries: 'Retries per file', download_throttle_after: 'Slow down after N errors', download_throttle_after_hint: 'After this many download errors, concurrency drops to 1.', download_recover_after: 'Restore speed after N successes', download_recover_after_hint: 'After this many successful downloads in a row, concurrency returns to normal.', download_timeout_sec: 'Download timeout (seconds)', download_timeout_sec_hint: 'Give up on a hung download/fetch after this many seconds so the bulk run can continue.', bulk_hard_cap: 'Max items per bulk run', zip_fetch_concurrency: 'ZIP fetch concurrency', zip_fetch_concurrency_hint: 'How many tweets to resolve/fetch in parallel while building ZIPs. Higher is faster; too high may rate-limit.',
-          bulk_section: 'Bulk media page', bulk_zip: 'Download as ZIP', bulk_zip_chunk: 'Split ZIP into chunks', bulk_zip_unchunked_warn: 'One large ZIP can freeze or crash the tab on big accounts.', bulk_zip_max_files: 'Max files per ZIP', bulk_zip_max_mb: 'Max MB per ZIP', bulk_scrape_limit_enabled: 'Limit scrape count', bulk_scrape_limit: 'Scrape limit', bulk_redownload: 'Also re-download already completed', bulk_manual_scroll: 'I\'ll scroll myself'
+          limits_section: 'Download limits', download_max_threads: 'Concurrent downloads', download_max_retries: 'Retries per file', download_throttle_after: 'Slow down after N errors', download_throttle_after_hint: 'After this many download errors, concurrency drops to 1.', download_recover_after: 'Restore speed after N successes', download_recover_after_hint: 'After this many successful downloads in a row, concurrency returns to normal.', download_timeout_sec: 'Download timeout (seconds)', download_timeout_sec_hint: 'Give up on a hung download/fetch after this many seconds so the bulk run can continue.', bulk_hard_cap: 'Max items per bulk run', zip_fetch_concurrency: 'ZIP fetch concurrency', zip_fetch_concurrency_hint: 'How many tweets to resolve/fetch in parallel while building ZIPs. Higher is faster; too high may rate-limit.', bulk_persist_retry: 'Keep retrying until done', bulk_persist_retry_hint: 'Soft failures (timeouts, rate limits) are retried with backoff until they succeed or you press Stop. Deleted/missing media is still skipped. Turn off to finish with whatever succeeded after normal retries.',
+          bulk_section: 'Bulk media page', bulk_zip: 'Download as ZIP', bulk_zip_chunk: 'Split ZIP into chunks', bulk_zip_unchunked_warn: 'One very large ZIP uses more RAM while packing. Prefer chunks on low-memory machines.', bulk_zip_max_files: 'Max files per ZIP', bulk_zip_max_mb: 'Max MB per ZIP', bulk_scrape_limit_enabled: 'Limit scrape count', bulk_scrape_limit: 'Scrape limit', bulk_redownload: 'Also re-download already completed', bulk_manual_scroll: 'I\'ll scroll myself'
         },
         bulk: {
           menu: 'Bulk download media page', start: 'Download all', watch: 'Watch while I scroll', download_found: 'Download {n} found', stop: 'Stop', need_media: 'Open a profile Media tab first.',
@@ -1811,10 +2036,12 @@ const TMD = (function () {
           scrolling: 'Scrolling… {n}/{limit} found', scrolling_unlimited: 'Scrolling… {n} found',
           watching: 'Scroll freely… {n}/{limit} found - click Download when ready', watching_unlimited: 'Scroll freely… {n} found - click Download when ready',
           nothing: 'Nothing to download', stopping: 'Stopping…',
+          waiting: 'Waiting {sec}s…',
+          retrying: '{n} to retry',
           downloading: 'Downloading {done}/{total} (failed {failed})',
           resolving: 'Resolving {done}/{total}… ({id})',
           fetching: 'Fetching media {done}/{total} - file {file}/{files} (failed {failed})',
-          zipping: 'Building ZIP part {n}… {pct}% ({files} files)',
+          zipping: 'Packing ZIP part {n} locally… {pct}% ({files} files) - not re-downloading',
           zip_saving: 'Writing ZIP part {n} to disk…',
           done: 'Done: {n} saved, {failed} failed', stopped: 'Stopped after {n}', failed: 'Failed'
         }
