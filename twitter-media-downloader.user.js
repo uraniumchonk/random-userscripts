@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     2.04
+// @version     2.05
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
@@ -376,6 +376,7 @@ const TMD = (function () {
       let is_exist = historyHas(status_id);
       this.status(btn_down, 'tmd-down');
       this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
+      btn_down.dataset.statusId = status_id;
       btn_group.insertBefore(btn_down, btn_share.nextSibling);
       btn_down.onclick = () => this.click(btn_down, status_id, is_exist);
       article.dataset.detected = 'true';
@@ -390,6 +391,7 @@ const TMD = (function () {
           let btn_img = document.createElement('div');
           btn_img.innerHTML = overlayButtonHtml(this.svg);
           btn_img.classList.add('tmd-down', 'tmd-img');
+          btn_img.dataset.statusId = status_id;
           this.status(btn_img, 'download');
           img.parentNode.appendChild(btn_img);
           btn_img.onclick = e => {
@@ -411,6 +413,7 @@ const TMD = (function () {
           let btn_down = document.createElement('div');
           btn_down.innerHTML = overlayButtonHtml(this.svg);
           btn_down.classList.add('tmd-down', 'tmd-media');
+          btn_down.dataset.statusId = status_id;
           this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
           if (getComputedStyle(li).position === 'static') li.style.position = 'relative';
           li.appendChild(btn_down);
@@ -425,12 +428,29 @@ const TMD = (function () {
         }
       });
     },
+    refreshStatusButtons: function (status_id) {
+      if (!status_id) return;
+      let title = lang.completed;
+      document.querySelectorAll('.tmd-down[data-status-id="' + status_id + '"]').forEach(btn => {
+        this.status(btn, 'completed', title);
+      });
+      // Fallback for buttons created before data-status-id existed / edge cases.
+      document.querySelectorAll('li[role="listitem"] a[href*="/status/' + status_id + '"]').forEach(a => {
+        let li = a.closest('li[role="listitem"]');
+        let btn = li && li.querySelector('.tmd-down');
+        if (btn) {
+          btn.dataset.statusId = status_id;
+          this.status(btn, 'completed', title);
+        }
+      });
+    },
     markDownloaded: async function (status_id) {
       let save_history = await GM_getValue('save_history', true);
       if (save_history && !historyHas(status_id)) {
         historyAdd(status_id);
         await this.storage(status_id);
       }
+      this.refreshStatusButtons(status_id);
     },
     buildMediaFiles: function (medias, info, out, index) {
       if (index) medias = [medias[index - 1]].filter(Boolean);
