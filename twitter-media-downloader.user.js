@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     2.05
+// @version     2.06
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
@@ -90,8 +90,141 @@ const TMD = (function () {
     return '<div><div><svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + svg + '</svg></div></div>';
   }
 
+  // Background tabs throttle page setTimeout heavily. Worker timers keep bulk waits/pumps moving.
+  let sleepWorker = null;
+  let sleepSeq = 0;
+  const sleepWaiters = new Map();
+
+  function ensureSleepWorker() {
+    if (sleepWorker === false) return null;
+    if (sleepWorker) return sleepWorker;
+    try {
+      let url = URL.createObjectURL(new Blob([
+        'onmessage=function(e){var id=e.data[0],ms=e.data[1];setTimeout(function(){postMessage(id)},ms);}'
+      ], {type: 'text/javascript'}));
+      sleepWorker = new Worker(url);
+      sleepWorker.onmessage = (e) => {
+        let resolve = sleepWaiters.get(e.data);
+        if (!resolve) return;
+        sleepWaiters.delete(e.data);
+        resolve();
+      };
+      sleepWorker.onerror = () => {
+        sleepWaiters.forEach(r => r());
+        sleepWaiters.clear();
+        sleepWorker = false;
+      };
+    } catch (e) {
+      sleepWorker = false;
+    }
+    return sleepWorker || null;
+  }
+
   function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    ms = Math.max(0, Number(ms) || 0);
+    return new Promise(resolve => {
+      let w = ensureSleepWorker();
+      if (!w) {
+        setTimeout(resolve, ms);
+        return;
+      }
+      let id = ++sleepSeq;
+      sleepWaiters.set(id, resolve);
+      w.postMessage([id, ms]);
+    });
+  }
+
+  // Cancellable delay that still fires on schedule in background tabs.
+  function bgTimeout(fn, ms) {
+    let alive = true;
+    sleep(ms).then(() => {
+      if (alive) fn();
+    });
+    return () => { alive = false; };
+  }
+
+  // Chrome deprioritizes hidden tabs; nearly-silent audio keeps the event loop alive for GM callbacks.
+  let bgKeepAliveRefs = 0;
+  let bgAudio = null;
+  let bgAudioCtx = null;
+  let bgOsc = null;
+  let bgKeepAliveVisHandler = null;
+
+  function startBgAudioFallback() {
+    try {
+      let AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!bgAudioCtx) {
+        bgAudioCtx = new AC();
+        bgOsc = bgAudioCtx.createOscillator();
+        let gain = bgAudioCtx.createGain();
+        gain.gain.value = 0.00001;
+        bgOsc.frequency.value = 20;
+        bgOsc.connect(gain);
+        gain.connect(bgAudioCtx.destination);
+        bgOsc.start();
+      }
+      if (bgAudioCtx.state === 'suspended') bgAudioCtx.resume().catch(() => {});
+    } catch (e) { /* ignore */ }
+  }
+
+  function startBgKeepAliveMedia() {
+    try {
+      if (!bgAudio) {
+        // Minimal silent WAV; looped so the tab is treated as media-active.
+        bgAudio = new Audio('data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA');
+        bgAudio.loop = true;
+        bgAudio.volume = 0.01;
+      }
+      let play = bgAudio.play();
+      if (play && play.catch) play.catch(() => startBgAudioFallback());
+    } catch (e) {
+      startBgAudioFallback();
+    }
+  }
+
+  function stopBgKeepAliveMedia() {
+    try {
+      if (bgAudio) {
+        bgAudio.pause();
+        bgAudio.currentTime = 0;
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (bgOsc) {
+        bgOsc.stop();
+        bgOsc.disconnect();
+      }
+      if (bgAudioCtx) bgAudioCtx.close();
+    } catch (e) { /* ignore */ }
+    bgOsc = null;
+    bgAudioCtx = null;
+  }
+
+  function acquireBgKeepAlive() {
+    bgKeepAliveRefs += 1;
+    if (bgKeepAliveRefs !== 1) return;
+    startBgKeepAliveMedia();
+    if (!bgKeepAliveVisHandler) {
+      bgKeepAliveVisHandler = () => {
+        if (bgKeepAliveRefs <= 0) return;
+        if (document.visibilityState === 'visible') return;
+        // Re-assert media activity after hide; some browsers suspend AudioContext.
+        startBgKeepAliveMedia();
+        startBgAudioFallback();
+      };
+      document.addEventListener('visibilitychange', bgKeepAliveVisHandler);
+    }
+  }
+
+  function releaseBgKeepAlive() {
+    bgKeepAliveRefs = Math.max(0, bgKeepAliveRefs - 1);
+    if (bgKeepAliveRefs > 0) return;
+    stopBgKeepAliveMedia();
+    if (bgKeepAliveVisHandler) {
+      document.removeEventListener('visibilitychange', bgKeepAliveVisHandler);
+      bgKeepAliveVisHandler = null;
+    }
   }
 
   const LIMIT_DEFAULTS = {
@@ -512,7 +645,7 @@ const TMD = (function () {
       let timeoutMs = await getTimeoutMs();
       return new Promise((resolve, reject) => {
         let settled = false;
-        let timer = setTimeout(() => {
+        let cancelTimer = bgTimeout(() => {
           if (settled) return;
           settled = true;
           reject(new Error('TWEET_UNAVAILABLE'));
@@ -520,7 +653,7 @@ const TMD = (function () {
         const done = (fn, arg) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          cancelTimer();
           fn(arg);
         };
         GM_xmlhttpRequest({
@@ -1000,19 +1133,19 @@ const TMD = (function () {
       if (cookies.ct0 && cookies.ct0.length === 32) headers['x-guest-token'] = cookies.gt;
       let timeoutMs = await getTimeoutMs();
       let ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      let timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, timeoutMs);
+      let cancelAbort = bgTimeout(() => { if (ctrl) ctrl.abort(); }, timeoutMs);
       let tweet_detail;
       try {
         let fetchPromise = fetch(url, ctrl ? {headers: headers, signal: ctrl.signal} : {headers: headers});
         let result = await Promise.race([
           fetchPromise,
-          new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT')), timeoutMs))
+          sleep(timeoutMs).then(() => { throw new Error('TIMEOUT'); })
         ]);
         tweet_detail = await result.json();
       } catch (e) {
         throw new Error('TWEET_UNAVAILABLE');
       } finally {
-        clearTimeout(timer);
+        cancelAbort();
       }
       let tweet_result = tweet_detail && tweet_detail.data && tweet_detail.data.tweetResult && tweet_detail.data.tweetResult.result;
       if (!tweet_result) throw new Error('TWEET_UNAVAILABLE');
@@ -1071,7 +1204,7 @@ const TMD = (function () {
       let timeoutMs = await getTimeoutMs();
       return new Promise((resolve, reject) => {
         let settled = false;
-        let timer = setTimeout(() => {
+        let cancelTimer = bgTimeout(() => {
           if (settled) return;
           settled = true;
           reject(new Error('TIMEOUT'));
@@ -1079,7 +1212,7 @@ const TMD = (function () {
         const done = (fn, arg) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          cancelTimer();
           fn(arg);
         };
         GM_xmlhttpRequest({
@@ -1101,7 +1234,7 @@ const TMD = (function () {
       return new Promise((resolve, reject) => {
         let url = URL.createObjectURL(blob);
         let settled = false;
-        let timer = setTimeout(() => {
+        let cancelTimer = bgTimeout(() => {
           if (settled) return;
           settled = true;
           URL.revokeObjectURL(url);
@@ -1110,10 +1243,11 @@ const TMD = (function () {
         const finish = (fn, arg) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          cancelTimer();
           URL.revokeObjectURL(url);
           fn(arg);
         };
+        acquireBgKeepAlive();
         GM_download({
           url: url,
           name: name,
@@ -1121,6 +1255,8 @@ const TMD = (function () {
           onerror: result => finish(reject, result || new Error('DOWNLOAD_FAILED')),
           ontimeout: result => finish(reject, result || new Error('TIMEOUT'))
         });
+      }).finally(() => {
+        releaseBgKeepAlive();
       });
     },
     bulk: (function () {
@@ -1184,6 +1320,7 @@ const TMD = (function () {
       }
 
       function setRunning(isRunning, mode) {
+        let wasRunning = running;
         running = isRunning;
         phase = isRunning ? (mode || 'download') : 'idle';
         let allowStart = mode === 'collect-manual';
@@ -1194,6 +1331,8 @@ const TMD = (function () {
           if (el) el.disabled = isRunning;
         });
         if (fab) fab.classList.toggle('tmd-bulk-fab-running', isRunning);
+        if (isRunning && !wasRunning) acquireBgKeepAlive();
+        else if (!isRunning && wasRunning) releaseBgKeepAlive();
         if (!isRunning) updateStartLabel();
       }
 
@@ -1271,7 +1410,7 @@ const TMD = (function () {
           let left = fileCount;
           let success = true;
           let settled = false;
-          let timer = setTimeout(() => {
+          let cancelTimer = bgTimeout(() => {
             if (settled) return;
             settled = true;
             resolve(false);
@@ -1279,7 +1418,7 @@ const TMD = (function () {
           const finish = (value) => {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
+            cancelTimer();
             resolve(value);
           };
           resolved.files.forEach(file => {
@@ -1704,6 +1843,21 @@ const TMD = (function () {
               if (opts.manual) updateStartLabel(foundCount);
             };
 
+            let streamWake = null;
+            const kickStream = () => {
+              if (!streamWake) return;
+              let resolve = streamWake;
+              streamWake = null;
+              resolve();
+            };
+            const waitStream = async () => {
+              await Promise.race([
+                new Promise(r => { streamWake = r; }),
+                sleep(200)
+              ]);
+              streamWake = null;
+            };
+
             const onNewId = (id) => {
               if (!opts.stream) return;
               if (!opts.redownload && historyHas(id)) return;
@@ -1712,6 +1866,7 @@ const TMD = (function () {
               streamQueue.push(id);
               streamTotal += 1;
               refreshStatus();
+              kickStream();
             };
 
             const streamer = (async () => {
@@ -1733,13 +1888,14 @@ const TMD = (function () {
                     } finally {
                       active -= 1;
                       refreshStatus();
+                      kickStream();
                     }
                   })();
                 }
               };
               while (!abort && (!collectDone || streamQueue.length || active > 0)) {
                 pump();
-                await sleep(120);
+                if (!abort && (streamQueue.length || active > 0 || !collectDone)) await waitStream();
               }
             })();
 
@@ -1754,6 +1910,7 @@ const TMD = (function () {
                 }, onNewId);
 
             collectDone = true;
+            kickStream();
 
             if (opts.stream) {
               setRunning(true, 'download');
@@ -2105,16 +2262,17 @@ const TMD = (function () {
           this.update();
           return new Promise(resolve => {
             let settled = false;
-            let timer = setTimeout(() => {
+            let cancelTimer = bgTimeout(() => {
               finish(() => this.retry(task, {details: {current: 'TIMEOUT'}}));
             }, download_timeout_ms);
             const finish = (fn) => {
               if (settled) return;
               settled = true;
-              clearTimeout(timer);
+              cancelTimer();
               try { fn(); } catch (e) { console.warn('[TMD] download finish', e); }
               resolve();
             };
+            acquireBgKeepAlive();
             GM_download({
               url: task.url,
               name: task.name,
@@ -2136,6 +2294,8 @@ const TMD = (function () {
                 finish(() => this.retry(task, result));
               }
             });
+          }).finally(() => {
+            releaseBgKeepAlive();
           });
         },
         retry: function (task, result) {
