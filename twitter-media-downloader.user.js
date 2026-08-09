@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     2.06
+// @version     2.07
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
@@ -132,6 +132,37 @@ const TMD = (function () {
       sleepWaiters.set(id, resolve);
       w.postMessage([id, ms]);
     });
+  }
+
+  function randInt(min, max) {
+    min = Math.ceil(min);
+    max = Math.floor(max);
+    if (max <= min) return min;
+    return min + Math.floor(Math.random() * (max - min + 1));
+  }
+
+  // Spread fixed delays so retries/cooldowns don't land on the same tick.
+  function jitter(ms, spread) {
+    ms = Math.max(0, Number(ms) || 0);
+    spread = spread == null ? 0.35 : spread;
+    let lo = Math.max(0, 1 - spread);
+    let hi = 1 + spread;
+    return Math.round(ms * (lo + Math.random() * (hi - lo)));
+  }
+
+  function humanPause(minMs, maxMs) {
+    return sleep(randInt(minMs, maxMs));
+  }
+
+  // Light pacing for bulk GraphQL/media traffic - breaks metronomic request cadence.
+  let bulkPaceCount = 0;
+  async function bulkHumanPace(opts) {
+    opts = opts || {};
+    if (opts.reset) bulkPaceCount = 0;
+    bulkPaceCount += 1;
+    await humanPause(opts.min != null ? opts.min : 45, opts.max != null ? opts.max : 190);
+    // Occasional longer pause so runs don't look like a fixed-interval scraper.
+    if (bulkPaceCount % randInt(7, 14) === 0) await humanPause(320, 1100);
   }
 
   // Cancellable delay that still fires on schedule in background tabs.
@@ -1403,6 +1434,7 @@ const TMD = (function () {
       }
 
       async function downloadOneLoose(status_id, timeoutSec) {
+        await bulkHumanPace();
         let resolved = await TMD.resolveTweetMedia(status_id);
         let fileCount = resolved.files.length;
         if (!fileCount) throw new Error('MEDIA_NOT_FOUND');
@@ -1421,20 +1453,28 @@ const TMD = (function () {
             cancelTimer();
             resolve(value);
           };
-          resolved.files.forEach(file => {
-            TMD.downloader.add({
-              url: file.url,
-              name: file.name,
-              onload: () => {
-                left -= 1;
-                if (left === 0) finish(success);
-              },
-              onerror: () => {
-                success = false;
-                left -= 1;
-                if (left === 0) finish(false);
-              }
-            });
+          (async () => {
+            for (let i = 0; i < resolved.files.length; i++) {
+              if (settled) return;
+              if (i > 0) await humanPause(25, 110);
+              let file = resolved.files[i];
+              TMD.downloader.add({
+                url: file.url,
+                name: file.name,
+                onload: () => {
+                  left -= 1;
+                  if (left === 0) finish(success);
+                },
+                onerror: () => {
+                  success = false;
+                  left -= 1;
+                  if (left === 0) finish(false);
+                }
+              });
+            }
+          })().catch(e => {
+            console.warn('[TMD] bulk loose queue', status_id, e);
+            finish(false);
           });
         });
         if (ok) await TMD.markDownloaded(status_id);
@@ -1521,7 +1561,7 @@ const TMD = (function () {
         let ids = [];
         let root = getScrollRoot();
         scrollToY(root, 0);
-        await sleep(300);
+        await sleep(jitter(320));
         // Only "no new status IDs" counts as idle. Scroll-height jitter must not reset this.
         // Stay patient: X often pauses loading mid-grid before the next chunk arrives.
         let noNewIdRounds = 0;
@@ -1543,12 +1583,13 @@ const TMD = (function () {
           if (last) {
             try { last.scrollIntoView({ block: 'end', inline: 'nearest' }); } catch (e) { /* ignore */ }
           }
-          scrollByY(root, Math.max(getClientHeight(root) * 1.75, 1800));
+          let scrollMul = 1.45 + Math.random() * 0.7;
+          scrollByY(root, Math.max(getClientHeight(root) * scrollMul, randInt(1400, 2200)));
 
           let idGrew = false;
           let waitedForLoader = false;
           for (let i = 0; i < 10 && !abort; i++) {
-            await sleep(220);
+            await sleep(jitter(220, 0.4));
             scanIds(seen, ids, onNewId);
             if (ids.length > limit) ids.length = limit;
             if (ids.length > before) {
@@ -1569,12 +1610,14 @@ const TMD = (function () {
             noNewIdRounds = 0;
             endConfirm = 0;
             stableBottomHeight = -1;
+            // Occasional dwell after a successful page, like a human pausing on the grid.
+            if (Math.random() < 0.18) await humanPause(200, 700);
             continue;
           }
 
           noNewIdRounds += 1;
           scrollToY(root, getScrollHeight(root));
-          await sleep(waitedForLoader || isLoadingMore() ? 700 : 450);
+          await sleep(jitter(waitedForLoader || isLoadingMore() ? 700 : 450, 0.4));
           scanIds(seen, ids, onNewId);
           if (ids.length > limit) ids.length = limit;
           onProgress(ids.length);
@@ -1596,7 +1639,7 @@ const TMD = (function () {
               stableBottomHeight = h;
             }
             // Pause between confirms so a late page can still arrive.
-            await sleep(450);
+            await sleep(jitter(450, 0.4));
             scanIds(seen, ids, onNewId);
             if (ids.length > before) {
               noNewIdRounds = 0;
@@ -1612,8 +1655,8 @@ const TMD = (function () {
 
           if (endConfirm >= END_CONFIRM_NEED) break;
           if (!atBottom) {
-            scrollByY(root, 3000);
-            await sleep(300);
+            scrollByY(root, randInt(2400, 3600));
+            await sleep(jitter(300, 0.4));
             continue;
           }
           if (noNewIdRounds >= MAX_NO_NEW) break;
@@ -1818,6 +1861,7 @@ const TMD = (function () {
                 : lang.bulk.scrolling_unlimited.replace('{n}', String(n));
             };
             setRunning(true, opts.manual ? 'collect-manual' : 'collect-auto');
+            await bulkHumanPace({reset: true, min: 80, max: 220});
             setStatus(collectStatus(0));
             if (opts.manual) updateStartLabel(0);
 
@@ -1873,7 +1917,7 @@ const TMD = (function () {
               if (!opts.stream) return;
               let conc = await getPositiveInt('download_max_threads', LIMIT_DEFAULTS.download_max_threads);
               let active = 0;
-              const pump = () => {
+              const pump = async () => {
                 while (!abort && active < conc && streamQueue.length) {
                   active += 1;
                   let status_id = streamQueue.shift();
@@ -1891,10 +1935,11 @@ const TMD = (function () {
                       kickStream();
                     }
                   })();
+                  if (streamQueue.length && active < conc) await humanPause(40, 170);
                 }
               };
               while (!abort && (!collectDone || streamQueue.length || active > 0)) {
-                pump();
+                await pump();
                 if (!abort && (streamQueue.length || active > 0 || !collectDone)) await waitStream();
               }
             })();
@@ -1975,7 +2020,7 @@ const TMD = (function () {
             }
             queue = nextQueue;
             if (queue.length && persist && !abort) {
-              let cool = Math.min(60000, 4000 * Math.min(round, 10));
+              let cool = jitter(Math.min(60000, 4000 * Math.min(round, 10)), 0.4);
               setStatus((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(cool / 1000)))
                 + ' - ' + (lang.bulk.retrying || '{n} to retry').replace('{n}', String(queue.length)));
               await sleep(cool);
@@ -2081,7 +2126,7 @@ const TMD = (function () {
               if (abort) throw new Error('ABORTED');
               try {
                 if (attempt > 0) {
-                  let wait = Math.min(12000, 1000 * Math.pow(2, attempt - 1));
+                  let wait = jitter(Math.min(12000, 1000 * Math.pow(2, attempt - 1)), 0.45);
                   progress((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(wait / 1000))));
                   await sleep(wait);
                 }
@@ -2100,12 +2145,15 @@ const TMD = (function () {
               if (abort) throw new Error('ABORTED');
               try {
                 if (attempt > 0) {
-                  let wait = Math.min(15000, 1500 * Math.pow(2, attempt - 1));
+                  let wait = jitter(Math.min(15000, 1500 * Math.pow(2, attempt - 1)), 0.45);
                   progress((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(wait / 1000))));
                   await sleep(wait);
+                } else {
+                  await bulkHumanPace({min: 55, max: 210});
                 }
                 let resolved = await TMD.resolveTweetMedia(status_id);
-                let buffers = await Promise.all(resolved.files.map(async (file) => {
+                let buffers = await Promise.all(resolved.files.map(async (file, idx) => {
+                  await humanPause(15 + idx * 45, 70 + idx * 100);
                   let buf = await fetchBufferRetry(file.url);
                   let data = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
                   return {
@@ -2136,8 +2184,9 @@ const TMD = (function () {
               }
               let left = (queue.length - i) + nextQueue.length;
               progress(activeConc < configuredConc ? ('slow mode x' + activeConc) : '', left);
-              let results = await Promise.all(batch.map(async (status_id) => {
+              let results = await Promise.all(batch.map(async (status_id, batchIdx) => {
                 try {
+                  if (batchIdx > 0) await humanPause(batchIdx * 35, batchIdx * 35 + 120);
                   return await fetchOne(status_id);
                 } catch (e) {
                   console.warn('[TMD] bulk zip', status_id, e);
@@ -2181,7 +2230,7 @@ const TMD = (function () {
                 errStreak += batchFail;
                 okStreak = 0;
                 activeConc = 1;
-                let cool = Math.min(20000, 2000 + errStreak * 750);
+                let cool = jitter(Math.min(20000, 2000 + errStreak * 750), 0.4);
                 progress((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(cool / 1000))), nextQueue.length + (queue.length - i));
                 await sleep(cool);
               } else if (batchOk > 0) {
@@ -2191,11 +2240,13 @@ const TMD = (function () {
                   activeConc = Math.min(configuredConc, activeConc + 1);
                   okStreak = 0;
                 }
+                // Brief settle between successful batches.
+                await humanPause(40, 160);
               }
             }
             queue = nextQueue;
             if (queue.length && persist && !abort) {
-              let cool = Math.min(60000, 5000 * Math.min(round, 10));
+              let cool = jitter(Math.min(60000, 5000 * Math.min(round, 10)), 0.4);
               progress((lang.bulk.waiting || 'Waiting {sec}s…').replace('{sec}', String(Math.ceil(cool / 1000))), queue.length);
               await sleep(cool);
               activeConc = 1;
