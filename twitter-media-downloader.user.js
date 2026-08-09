@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     2.01
+// @version     2.04
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
@@ -834,6 +834,12 @@ const TMD = (function () {
       let bulk_manual_input = $element(bulk_manual_row, 'input', null, 'checkbox', 'tmd-switch');
       bulk_manual_input.checked = await GM_getValue('bulk_manual_scroll', false);
 
+      let bulk_stream_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
+      $element(bulk_stream_row, 'span', null, lang.dialog.bulk_stream_download, 'tmd-settings-label');
+      let bulk_stream_input = $element(bulk_stream_row, 'input', null, 'checkbox', 'tmd-switch');
+      bulk_stream_input.checked = await GM_getValue('bulk_stream_download', true);
+      bulk_stream_input.title = lang.dialog.bulk_stream_download_hint || '';
+
       const syncBulkUi = () => {
         let zipOn = bulk_zip_input.checked;
         bulk_chunk_row.style.display = zipOn ? '' : 'none';
@@ -841,6 +847,7 @@ const TMD = (function () {
         bulk_mb_row.style.display = zipOn && bulk_chunk_input.checked ? '' : 'none';
         bulk_warn.style.display = zipOn && !bulk_chunk_input.checked ? '' : 'none';
         bulk_limit_row.style.display = bulk_limit_enable_input.checked ? '' : 'none';
+        bulk_stream_row.style.display = zipOn ? 'none' : '';
       };
       bulk_zip_input.onchange = () => {
         GM_setValue('bulk_zip', bulk_zip_input.checked);
@@ -859,6 +866,9 @@ const TMD = (function () {
       };
       bulk_manual_input.onchange = () => {
         GM_setValue('bulk_manual_scroll', bulk_manual_input.checked);
+      };
+      bulk_stream_input.onchange = () => {
+        GM_setValue('bulk_stream_download', bulk_stream_input.checked);
       };
       syncBulkUi();
 
@@ -906,6 +916,7 @@ const TMD = (function () {
         await GM_setValue('bulk_scrape_limit_enabled', bulk_limit_enable_input.checked);
         await savePositive(bulk_limit_input, 'bulk_scrape_limit');
         await GM_setValue('bulk_manual_scroll', bulk_manual_input.checked);
+        await GM_setValue('bulk_stream_download', bulk_stream_input.checked);
         await TMD.downloader.refreshLimits();
         wapper.remove();
       };
@@ -1094,7 +1105,7 @@ const TMD = (function () {
     },
     bulk: (function () {
       let bar, fab, statusEl, fabStatusEl, startBtn, stopBtn, hideBtn, optsEl;
-      let zipInput, chunkInput, redownloadInput, filesInput, mbInput, limitEnabledInput, limitInput, limitFields, warnEl, chunkFields, manualInput;
+      let zipInput, chunkInput, redownloadInput, filesInput, mbInput, limitEnabledInput, limitInput, limitFields, warnEl, chunkFields, manualInput, streamInput;
       let running = false;
       let abort = false;
       let collapsed = false;
@@ -1140,8 +1151,11 @@ const TMD = (function () {
       function updateStartLabel(foundCount) {
         if (!startBtn) return;
         if (phase === 'collect-manual') {
-          startBtn.textContent = (lang.bulk.download_found || 'Download {n} found')
-            .replace('{n}', String(foundCount != null ? foundCount : 0));
+          let streaming = !!(streamInput && streamInput.checked && zipInput && !zipInput.checked);
+          let tpl = streaming
+            ? (lang.bulk.finish_scroll || 'Done scrolling ({n} found)')
+            : (lang.bulk.download_found || 'Download {n} found');
+          startBtn.textContent = tpl.replace('{n}', String(foundCount != null ? foundCount : 0));
           return;
         }
         if (running) return;
@@ -1156,7 +1170,7 @@ const TMD = (function () {
         if (startBtn) startBtn.disabled = isRunning && !allowStart;
         if (stopBtn) stopBtn.disabled = !isRunning;
         if (hideBtn) hideBtn.disabled = false;
-        [zipInput, chunkInput, redownloadInput, filesInput, mbInput, limitEnabledInput, limitInput, manualInput].forEach(el => {
+        [zipInput, chunkInput, redownloadInput, filesInput, mbInput, limitEnabledInput, limitInput, manualInput, streamInput].forEach(el => {
           if (el) el.disabled = isRunning;
         });
         if (fab) fab.classList.toggle('tmd-bulk-fab-running', isRunning);
@@ -1170,12 +1184,17 @@ const TMD = (function () {
         if (chunkFields) chunkFields.style.display = zipOn && chunkInput.checked ? '' : 'none';
         if (warnEl) warnEl.style.display = zipOn && !chunkInput.checked ? '' : 'none';
         if (limitFields) limitFields.style.display = limitEnabledInput && limitEnabledInput.checked ? '' : 'none';
+        if (streamInput) {
+          let streamOpt = streamInput.closest('.tmd-bulk-opt');
+          if (streamOpt) streamOpt.style.display = zipOn ? 'none' : '';
+        }
         if (optsEl) {
           let hint = optsEl.querySelector('.tmd-bulk-hint');
           if (hint) {
-            hint.textContent = (manualInput && manualInput.checked)
-              ? (lang.bulk.opts_hint_manual || lang.bulk.opts_hint)
-              : lang.bulk.opts_hint;
+            let streaming = !zipOn && streamInput && streamInput.checked;
+            if (streaming) hint.textContent = lang.bulk.opts_hint_stream || lang.bulk.opts_hint;
+            else if (manualInput && manualInput.checked) hint.textContent = lang.bulk.opts_hint_manual || lang.bulk.opts_hint;
+            else hint.textContent = lang.bulk.opts_hint;
           }
         }
         if (!running) updateStartLabel();
@@ -1191,6 +1210,7 @@ const TMD = (function () {
         limitEnabledInput.checked = await GM_getValue('bulk_scrape_limit_enabled', false);
         limitInput.value = await getPositiveInt('bulk_scrape_limit', LIMIT_DEFAULTS.bulk_scrape_limit);
         if (manualInput) manualInput.checked = await GM_getValue('bulk_manual_scroll', false);
+        if (streamInput) streamInput.checked = await GM_getValue('bulk_stream_download', true);
         syncOptUi();
       }
 
@@ -1198,26 +1218,68 @@ const TMD = (function () {
         let maxFiles = parseInt(filesInput && filesInput.value, 10);
         let maxMb = parseInt(mbInput && mbInput.value, 10);
         let limit = parseInt(limitInput && limitInput.value, 10);
+        let zip = !!(zipInput && zipInput.checked);
         return {
-          zip: !!(zipInput && zipInput.checked),
+          zip: zip,
           chunk: !!(chunkInput && chunkInput.checked),
           redownload: !!(redownloadInput && redownloadInput.checked),
           maxFiles: !isNaN(maxFiles) && maxFiles > 0 ? maxFiles : LIMIT_DEFAULTS.bulk_zip_max_files,
           maxMb: !isNaN(maxMb) && maxMb > 0 ? maxMb : LIMIT_DEFAULTS.bulk_zip_max_mb,
           limitEnabled: !!(limitEnabledInput && limitEnabledInput.checked),
           limit: !isNaN(limit) && limit > 0 ? limit : LIMIT_DEFAULTS.bulk_scrape_limit,
-          manual: !!(manualInput && manualInput.checked)
+          manual: !!(manualInput && manualInput.checked),
+          stream: !zip && !!(streamInput && streamInput.checked)
         };
       }
 
-      function scanIds(seen, ids) {
+      function scanIds(seen, ids, onNewId) {
         document.querySelectorAll('li[role="listitem"] a[href*="/status/"]').forEach(a => {
           let id = statusIdFromHref(a.href);
           if (id && !seen.has(id)) {
             seen.add(id);
             ids.push(id);
+            if (onNewId) onNewId(id);
           }
         });
+      }
+
+      async function downloadOneLoose(status_id, timeoutSec) {
+        let resolved = await TMD.resolveTweetMedia(status_id);
+        let fileCount = resolved.files.length;
+        if (!fileCount) throw new Error('MEDIA_NOT_FOUND');
+        let ok = await new Promise(resolve => {
+          let left = fileCount;
+          let success = true;
+          let settled = false;
+          let timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            resolve(false);
+          }, timeoutSec * 1000 * Math.max(1, fileCount));
+          const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+          };
+          resolved.files.forEach(file => {
+            TMD.downloader.add({
+              url: file.url,
+              name: file.name,
+              onload: () => {
+                left -= 1;
+                if (left === 0) finish(success);
+              },
+              onerror: () => {
+                success = false;
+                left -= 1;
+                if (left === 0) finish(false);
+              }
+            });
+          });
+        });
+        if (ok) await TMD.markDownloaded(status_id);
+        return ok;
       }
 
       function isWindowScroller(root) {
@@ -1287,22 +1349,32 @@ const TMD = (function () {
         return getScrollTop(root) + getClientHeight(root) >= getScrollHeight(root) - pad;
       }
 
-      async function collectIdsAuto(limit, onProgress) {
+      function isLoadingMore() {
+        return !!(
+          document.querySelector('[role="progressbar"]') ||
+          document.querySelector('[data-testid="primaryColumn"] svg[aria-label*="Loading" i]') ||
+          document.querySelector('[data-testid="primaryColumn"] svg[aria-label*="Laden" i]')
+        );
+      }
+
+      async function collectIdsAuto(limit, onProgress, onNewId) {
         let seen = new Set();
         let ids = [];
         let root = getScrollRoot();
         scrollToY(root, 0);
         await sleep(300);
-        let idleRounds = 0;
-        let bottomStreak = 0;
-        const MAX_IDLE = 28;
-        const MAX_BOTTOM = 14;
+        // Only "no new status IDs" counts as idle. Scroll-height jitter must not reset this.
+        // Stay patient: X often pauses loading mid-grid before the next chunk arrives.
+        let noNewIdRounds = 0;
+        let endConfirm = 0;
+        let stableBottomHeight = -1;
+        const END_CONFIRM_NEED = 5;
+        const MAX_NO_NEW = 14;
 
         while (!abort && ids.length < limit) {
           root = getScrollRoot();
           let before = ids.length;
-          let beforeH = getScrollHeight(root);
-          scanIds(seen, ids);
+          scanIds(seen, ids, onNewId);
           if (ids.length > limit) ids.length = limit;
           onProgress(ids.length);
           if (ids.length >= limit) break;
@@ -1312,56 +1384,85 @@ const TMD = (function () {
           if (last) {
             try { last.scrollIntoView({ block: 'end', inline: 'nearest' }); } catch (e) { /* ignore */ }
           }
-          scrollByY(root, Math.max(getClientHeight(root) * 1.6, 1600));
+          scrollByY(root, Math.max(getClientHeight(root) * 1.75, 1800));
 
-          let grew = false;
-          for (let i = 0; i < 5 && !abort; i++) {
-            await sleep(160);
-            scanIds(seen, ids);
+          let idGrew = false;
+          let waitedForLoader = false;
+          for (let i = 0; i < 10 && !abort; i++) {
+            await sleep(220);
+            scanIds(seen, ids, onNewId);
             if (ids.length > limit) ids.length = limit;
-            if (ids.length > before || getScrollHeight(root) > beforeH + 40) {
-              grew = true;
+            if (ids.length > before) {
+              idGrew = true;
               break;
             }
+            if (isLoadingMore() && i < 8) {
+              waitedForLoader = true;
+              continue;
+            }
+            // Wait longer before assuming "quiet" - loader often appears late.
+            if (!isLoadingMore() && i >= 5) break;
           }
           onProgress(ids.length);
           if (ids.length >= limit) break;
 
-          if (grew) {
-            idleRounds = 0;
-            bottomStreak = 0;
+          if (idGrew) {
+            noNewIdRounds = 0;
+            endConfirm = 0;
+            stableBottomHeight = -1;
             continue;
           }
 
-          idleRounds += 1;
+          noNewIdRounds += 1;
           scrollToY(root, getScrollHeight(root));
-          await sleep(450);
-          scanIds(seen, ids);
-          if (ids.length > limit) ids.length = limit;
-          if (ids.length > before) {
-            idleRounds = 0;
-            bottomStreak = 0;
-            onProgress(ids.length);
-            continue;
-          }
-          scrollByY(root, 2400);
-          await sleep(500);
-          scanIds(seen, ids);
+          await sleep(waitedForLoader || isLoadingMore() ? 700 : 450);
+          scanIds(seen, ids, onNewId);
           if (ids.length > limit) ids.length = limit;
           onProgress(ids.length);
           if (ids.length > before) {
-            idleRounds = 0;
-            bottomStreak = 0;
+            noNewIdRounds = 0;
+            endConfirm = 0;
+            stableBottomHeight = -1;
             continue;
           }
-          if (isNearBottom(root, 500)) bottomStreak += 1;
-          else bottomStreak = 0;
-          if (bottomStreak >= MAX_BOTTOM || idleRounds >= MAX_IDLE) break;
+
+          let atBottom = isNearBottom(root, 280);
+          let loading = isLoadingMore();
+          let h = getScrollHeight(root);
+          if (atBottom && !loading) {
+            if (stableBottomHeight >= 0 && Math.abs(h - stableBottomHeight) < 60) {
+              endConfirm += 1;
+            } else {
+              endConfirm = 0;
+              stableBottomHeight = h;
+            }
+            // Pause between confirms so a late page can still arrive.
+            await sleep(450);
+            scanIds(seen, ids, onNewId);
+            if (ids.length > before) {
+              noNewIdRounds = 0;
+              endConfirm = 0;
+              stableBottomHeight = -1;
+              onProgress(ids.length);
+              continue;
+            }
+          } else {
+            endConfirm = 0;
+            if (!atBottom) stableBottomHeight = -1;
+          }
+
+          if (endConfirm >= END_CONFIRM_NEED) break;
+          if (!atBottom) {
+            scrollByY(root, 3000);
+            await sleep(300);
+            continue;
+          }
+          if (noNewIdRounds >= MAX_NO_NEW) break;
         }
         return ids;
       }
 
-      async function collectIdsManual(limit, onProgress) {
+      async function collectIdsManual(limit, onProgress, onNewId) {
         let seen = new Set();
         let ids = [];
         let lastReported = -1;
@@ -1378,7 +1479,7 @@ const TMD = (function () {
           };
           const tick = () => {
             if (done) return;
-            scanIds(seen, ids);
+            scanIds(seen, ids, onNewId);
             if (ids.length > limit) ids.length = limit;
             // Only touch the UI when the count changes - avoids layout thrash while scrolling.
             if (ids.length !== lastReported) {
@@ -1426,6 +1527,7 @@ const TMD = (function () {
                 '</div>' +
                 '<div class="tmd-bulk-opts">' +
                   '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-manual"> <span></span></label>' +
+                  '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-stream"> <span></span></label>' +
                   '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-limit-enabled"> <span></span></label>' +
                   '<span class="tmd-bulk-limit-fields">' +
                     '<label class="tmd-bulk-opt tmd-bulk-opt-num"><span></span> <input type="number" min="1" class="tmd-settings-number tmd-bulk-limit"></label>' +
@@ -1468,6 +1570,7 @@ const TMD = (function () {
             warnEl = bar.querySelector('.tmd-bulk-warn');
             chunkFields = bar.querySelector('.tmd-bulk-chunk-fields');
             manualInput = bar.querySelector('.tmd-bulk-manual');
+            streamInput = bar.querySelector('.tmd-bulk-stream');
             startBtn.onclick = () => TMD.bulk.start();
             stopBtn.onclick = () => TMD.bulk.stop();
             hideBtn.onclick = () => setCollapsed(true);
@@ -1478,6 +1581,7 @@ const TMD = (function () {
             chunkInput.onchange = syncOptUi;
             limitEnabledInput.onchange = syncOptUi;
             manualInput.onchange = syncOptUi;
+            streamInput.onchange = syncOptUi;
           }
           stopBtn.textContent = lang.bulk.stop;
           hideBtn.textContent = lang.bulk.hide;
@@ -1485,6 +1589,7 @@ const TMD = (function () {
           fab.title = lang.bulk.show_title;
           fab.setAttribute('aria-label', lang.bulk.show_title);
           bar.querySelector('.tmd-bulk-manual + span').textContent = lang.dialog.bulk_manual_scroll;
+          bar.querySelector('.tmd-bulk-stream + span').textContent = lang.dialog.bulk_stream_download;
           bar.querySelector('.tmd-bulk-limit-enabled + span').textContent = lang.dialog.bulk_scrape_limit_enabled;
           bar.querySelector('.tmd-bulk-limit').previousElementSibling.textContent = lang.dialog.bulk_scrape_limit;
           bar.querySelector('.tmd-bulk-zip + span').textContent = lang.dialog.bulk_zip;
@@ -1557,12 +1662,87 @@ const TMD = (function () {
             setStatus(collectStatus(0));
             if (opts.manual) updateStartLabel(0);
 
+            let foundCount = 0;
+            let streamQueue = [];
+            let streamQueued = new Set();
+            let streamDone = 0;
+            let streamFailed = 0;
+            let streamTotal = 0;
+            let collectDone = false;
+            let timeoutSec = await getPositiveInt('download_timeout_sec', LIMIT_DEFAULTS.download_timeout_sec);
+
+            const refreshStatus = () => {
+              let line = collectStatus(foundCount);
+              if (opts.stream) {
+                line += ' | ' + (lang.bulk.stream_progress || 'DL {done}/{total} (failed {failed}, queued {queued})')
+                  .replace('{done}', String(streamDone))
+                  .replace('{total}', String(streamTotal))
+                  .replace('{failed}', String(streamFailed))
+                  .replace('{queued}', String(streamQueue.length));
+              }
+              setStatus(line);
+              if (opts.manual) updateStartLabel(foundCount);
+            };
+
+            const onNewId = (id) => {
+              if (!opts.stream) return;
+              if (!opts.redownload && historyHas(id)) return;
+              if (streamQueued.has(id)) return;
+              streamQueued.add(id);
+              streamQueue.push(id);
+              streamTotal += 1;
+              refreshStatus();
+            };
+
+            const streamer = (async () => {
+              if (!opts.stream) return;
+              let conc = await getPositiveInt('download_max_threads', LIMIT_DEFAULTS.download_max_threads);
+              let active = 0;
+              const pump = () => {
+                while (!abort && active < conc && streamQueue.length) {
+                  active += 1;
+                  let status_id = streamQueue.shift();
+                  (async () => {
+                    try {
+                      let ok = await downloadOneLoose(status_id, timeoutSec);
+                      if (ok) streamDone += 1;
+                      else streamFailed += 1;
+                    } catch (e) {
+                      streamFailed += 1;
+                      console.warn('[TMD] bulk stream', status_id, e);
+                    } finally {
+                      active -= 1;
+                      refreshStatus();
+                    }
+                  })();
+                }
+              };
+              while (!abort && (!collectDone || streamQueue.length || active > 0)) {
+                pump();
+                await sleep(120);
+              }
+            })();
+
             let ids = opts.manual
               ? await collectIdsManual(limit, (n) => {
-                  setStatus(collectStatus(n));
-                  updateStartLabel(n);
-                })
-              : await collectIdsAuto(limit, (n) => setStatus(collectStatus(n)));
+                  foundCount = n;
+                  refreshStatus();
+                }, onNewId)
+              : await collectIdsAuto(limit, (n) => {
+                  foundCount = n;
+                  refreshStatus();
+                }, onNewId);
+
+            collectDone = true;
+
+            if (opts.stream) {
+              setRunning(true, 'download');
+              await streamer;
+              setStatus((abort ? lang.bulk.stopped : lang.bulk.done)
+                .replace('{n}', String(streamDone))
+                .replace('{failed}', String(streamFailed)));
+              return;
+            }
 
             if (abort) {
               setStatus(lang.bulk.stopped.replace('{n}', String(ids.length)));
@@ -1606,48 +1786,10 @@ const TMD = (function () {
                   ? ' - ' + (lang.bulk.retrying || '{n} to retry').replace('{n}', String(nextQueue.length + (queue.length - i - 1)))
                   : ''));
               try {
-                let resolved = await TMD.resolveTweetMedia(status_id);
-                let fileCount = resolved.files.length;
-                if (!fileCount) throw new Error('MEDIA_NOT_FOUND');
-                let ok = await new Promise(resolve => {
-                  let left = fileCount;
-                  let success = true;
-                  let settled = false;
-                  let timer = setTimeout(() => {
-                    if (settled) return;
-                    settled = true;
-                    resolve(false);
-                  }, timeoutSec * 1000 * Math.max(1, fileCount));
-                  const finish = (value) => {
-                    if (settled) return;
-                    settled = true;
-                    clearTimeout(timer);
-                    resolve(value);
-                  };
-                  resolved.files.forEach(file => {
-                    TMD.downloader.add({
-                      url: file.url,
-                      name: file.name,
-                      onload: () => {
-                        left -= 1;
-                        if (left === 0) finish(success);
-                      },
-                      onerror: () => {
-                        success = false;
-                        left -= 1;
-                        if (left === 0) finish(false);
-                      }
-                    });
-                  });
-                });
-                if (ok) {
-                  await TMD.markDownloaded(status_id);
-                  done += 1;
-                } else if (persist) {
-                  nextQueue.push(status_id);
-                } else {
-                  failed += 1;
-                }
+                let ok = await downloadOneLoose(status_id, timeoutSec);
+                if (ok) done += 1;
+                else if (persist) nextQueue.push(status_id);
+                else failed += 1;
               } catch (e) {
                 console.warn('[TMD] bulk loose', status_id, e);
                 if (persist && isPersistRequeueError(e)) nextQueue.push(status_id);
@@ -2025,16 +2167,18 @@ const TMD = (function () {
         dialog: {
           title: 'Download Settings', save: 'Save', save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', show_sensitive: 'Always show sensitive content', pattern: 'File Name Pattern',
           limits_section: 'Download limits', download_max_threads: 'Concurrent downloads', download_max_retries: 'Retries per file', download_throttle_after: 'Slow down after N errors', download_throttle_after_hint: 'After this many download errors, concurrency drops to 1.', download_recover_after: 'Restore speed after N successes', download_recover_after_hint: 'After this many successful downloads in a row, concurrency returns to normal.', download_timeout_sec: 'Download timeout (seconds)', download_timeout_sec_hint: 'Give up on a hung download/fetch after this many seconds so the bulk run can continue.', bulk_hard_cap: 'Max items per bulk run', zip_fetch_concurrency: 'ZIP fetch concurrency', zip_fetch_concurrency_hint: 'How many tweets to resolve/fetch in parallel while building ZIPs. Higher is faster; too high may rate-limit.', bulk_persist_retry: 'Keep retrying until done', bulk_persist_retry_hint: 'Soft failures (timeouts, rate limits) are retried with backoff until they succeed or you press Stop. Deleted/missing media is still skipped. Turn off to finish with whatever succeeded after normal retries.',
-          bulk_section: 'Bulk media page', bulk_zip: 'Download as ZIP', bulk_zip_chunk: 'Split ZIP into chunks', bulk_zip_unchunked_warn: 'One very large ZIP uses more RAM while packing. Prefer chunks on low-memory machines.', bulk_zip_max_files: 'Max files per ZIP', bulk_zip_max_mb: 'Max MB per ZIP', bulk_scrape_limit_enabled: 'Limit scrape count', bulk_scrape_limit: 'Scrape limit', bulk_redownload: 'Also re-download already completed', bulk_manual_scroll: 'I\'ll scroll myself'
+          bulk_section: 'Bulk media page', bulk_zip: 'Download as ZIP', bulk_zip_chunk: 'Split ZIP into chunks', bulk_zip_unchunked_warn: 'One very large ZIP uses more RAM while packing. Prefer chunks on low-memory machines.', bulk_zip_max_files: 'Max files per ZIP', bulk_zip_max_mb: 'Max MB per ZIP', bulk_scrape_limit_enabled: 'Limit scrape count', bulk_scrape_limit: 'Scrape limit', bulk_redownload: 'Also re-download already completed', bulk_manual_scroll: 'I\'ll scroll myself', bulk_stream_download: 'Download while scrolling', bulk_stream_download_hint: 'Loose downloads only. Starts saving as soon as media is found during auto/manual scroll. Hidden when ZIP is on.'
         },
         bulk: {
-          menu: 'Bulk download media page', start: 'Download all', watch: 'Watch while I scroll', download_found: 'Download {n} found', stop: 'Stop', need_media: 'Open a profile Media tab first.',
+          menu: 'Bulk download media page', start: 'Download all', watch: 'Watch while I scroll', download_found: 'Download {n} found', finish_scroll: 'Done scrolling ({n} found)', stop: 'Stop', need_media: 'Open a profile Media tab first.',
           hide: 'Hide', hide_title: 'Hide bulk panel', show: 'Bulk download', show_title: 'Show bulk download panel',
           opts_hint: 'These options apply to this run only. Defaults come from Settings.',
           opts_hint_manual: 'Scroll until you reach the bottom (or your limit). The count updates live - then click Download N found.',
+          opts_hint_stream: 'Loose mode: downloads start as items are found while scrolling. Click Done scrolling when finished (manual), or wait for auto-scroll to end.',
           redownload_confirm: 'Re-download is on. Previously completed tweets will be fetched again. Continue?',
           scrolling: 'Scrolling… {n}/{limit} found', scrolling_unlimited: 'Scrolling… {n} found',
           watching: 'Scroll freely… {n}/{limit} found - click Download when ready', watching_unlimited: 'Scroll freely… {n} found - click Download when ready',
+          stream_progress: 'DL {done}/{total} (failed {failed}, queued {queued})',
           nothing: 'Nothing to download', stopping: 'Stopping…',
           waiting: 'Waiting {sec}s…',
           retrying: '{n} to retry',
