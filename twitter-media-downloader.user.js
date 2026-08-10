@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     2.07
+// @version     2.08
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
@@ -9,6 +9,8 @@
 // @grant       GM_registerMenuCommand
 // @grant       GM_setValue
 // @grant       GM_getValue
+// @grant       GM_addValueChangeListener
+// @grant       GM_removeValueChangeListener
 // @grant       GM_download
 // @grant       GM_xmlhttpRequest
 // @connect     cdn.syndication.twimg.com
@@ -394,6 +396,192 @@ const TMD = (function () {
     return (await getPositiveInt('download_timeout_sec', LIMIT_DEFAULTS.download_timeout_sec)) * 1000;
   }
 
+  // Coordinate download/fetch concurrency across open X tabs running this script.
+  const TabSync = (function () {
+    const CHANNEL = 'tmd-tab-sync-v1';
+    const GM_KEY = 'tmd_tab_sync_pulse';
+    const STALE_MS = 25000;
+    let tabId = 't' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
+    let enabled = true;
+    let channel = null;
+    let peers = new Map();
+    let local = { downloads: 0, fetches: 0, bulk: false, path: '', user: '', ts: 0 };
+    let limits = {
+      downloads: LIMIT_DEFAULTS.download_max_threads,
+      fetches: LIMIT_DEFAULTS.zip_fetch_concurrency
+    };
+    let waiters = [];
+    let started = false;
+
+    function wake() {
+      let list = waiters.splice(0);
+      for (let i = 0; i < list.length; i++) list[i]();
+    }
+
+    function prune() {
+      let now = Date.now();
+      peers.forEach((p, id) => {
+        if (!p || now - (p.ts || 0) > STALE_MS) peers.delete(id);
+      });
+    }
+
+    function remoteSum(field) {
+      prune();
+      let n = 0;
+      peers.forEach(p => { n += p[field] || 0; });
+      return n;
+    }
+
+    function globalSum(field) {
+      return (local[field] || 0) + remoteSum(field);
+    }
+
+    function publish() {
+      local.ts = Date.now();
+      local.path = location.pathname || '';
+      let msg = {
+        type: 'state',
+        id: tabId,
+        downloads: local.downloads,
+        fetches: local.fetches,
+        bulk: local.bulk,
+        path: local.path,
+        user: local.user,
+        ts: local.ts
+      };
+      try { if (channel) channel.postMessage(msg); } catch (e) { /* ignore */ }
+      try { GM_setValue(GM_KEY, JSON.stringify(msg)); } catch (e) { /* ignore */ }
+    }
+
+    function onRemote(msg) {
+      if (!msg || !msg.id || msg.id === tabId) return;
+      if (msg.type === 'bye') {
+        peers.delete(msg.id);
+        wake();
+        return;
+      }
+      if (msg.type === 'state') {
+        peers.set(msg.id, msg);
+        wake();
+      }
+    }
+
+    async function refresh() {
+      enabled = await GM_getValue('cross_tab_sync', true);
+      limits.downloads = await getPositiveInt('download_max_threads', LIMIT_DEFAULTS.download_max_threads);
+      limits.fetches = await getPositiveInt('zip_fetch_concurrency', LIMIT_DEFAULTS.zip_fetch_concurrency);
+      return enabled;
+    }
+
+    async function acquire(kind) {
+      await refresh();
+      let field = kind === 'download' ? 'downloads' : 'fetches';
+      let max = kind === 'download' ? limits.downloads : limits.fetches;
+      if (!enabled) {
+        local[field] += 1;
+        return;
+      }
+      for (;;) {
+        prune();
+        if (globalSum(field) < max) {
+          local[field] += 1;
+          publish();
+          await sleep(randInt(20, 70));
+          if (globalSum(field) <= max) return;
+          local[field] = Math.max(0, local[field] - 1);
+          publish();
+        }
+        await Promise.race([
+          new Promise(r => { waiters.push(r); }),
+          sleep(randInt(140, 320))
+        ]);
+      }
+    }
+
+    function release(kind) {
+      let field = kind === 'download' ? 'downloads' : 'fetches';
+      local[field] = Math.max(0, local[field] - 1);
+      publish();
+      wake();
+    }
+
+    function setBulk(isBulk, user) {
+      local.bulk = !!isBulk;
+      local.user = isBulk ? (user || mediaPageUser()) : '';
+      publish();
+    }
+
+    function summary() {
+      prune();
+      let peerBulk = 0;
+      peers.forEach(p => { if (p.bulk) peerBulk += 1; });
+      return {
+        enabled: enabled,
+        peers: peers.size,
+        peerBulk: peerBulk,
+        remoteDownloads: remoteSum('downloads'),
+        remoteFetches: remoteSum('fetches'),
+        localDownloads: local.downloads,
+        localFetches: local.fetches
+      };
+    }
+
+    async function sharedZipConcurrency(configured) {
+      await refresh();
+      if (!enabled) return configured;
+      let peerBulk = 0;
+      peers.forEach(p => { if (p.bulk) peerBulk += 1; });
+      if (peerBulk <= 0) return configured;
+      return Math.max(1, Math.ceil(configured / (peerBulk + 1)));
+    }
+
+    function init() {
+      if (started) return;
+      started = true;
+      try {
+        channel = new BroadcastChannel(CHANNEL);
+        channel.onmessage = e => onRemote(e && e.data);
+      } catch (e) {
+        channel = null;
+      }
+      if (typeof GM_addValueChangeListener === 'function') {
+        GM_addValueChangeListener(GM_KEY, (name, oldVal, newVal, remote) => {
+          if (!remote || newVal == null) return;
+          try {
+            onRemote(typeof newVal === 'string' ? JSON.parse(newVal) : newVal);
+          } catch (e) { /* ignore */ }
+        });
+      }
+      refresh();
+      publish();
+      (async function heartbeat() {
+        while (started) {
+          await sleep(2000);
+          publish();
+          wake();
+        }
+      })();
+      window.addEventListener('pagehide', () => {
+        try {
+          let bye = { type: 'bye', id: tabId, ts: Date.now() };
+          if (channel) channel.postMessage(bye);
+          GM_setValue(GM_KEY, JSON.stringify(bye));
+        } catch (e) { /* ignore */ }
+      });
+    }
+
+    return {
+      init: init,
+      acquire: acquire,
+      release: release,
+      setBulk: setBulk,
+      summary: summary,
+      refresh: refresh,
+      sharedZipConcurrency: sharedZipConcurrency,
+      isEnabled: () => enabled
+    };
+  })();
+
   function syndicationToken(id) {
     return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
   }
@@ -411,6 +599,7 @@ const TMD = (function () {
     init: async function () {
       await this.downloader.refreshLimits();
       lang = this.language.en;
+      TabSync.init();
       GM_registerMenuCommand(lang.settings, this.settings);
       host = location.hostname;
       is_tweetdeck = host.indexOf('tweetdeck') >= 0;
@@ -970,6 +1159,16 @@ const TMD = (function () {
         GM_setValue('bulk_persist_retry', persist_input.checked);
       };
 
+      let cross_tab_row = $element(limits, 'label', null, null, 'tmd-settings-row');
+      $element(cross_tab_row, 'span', null, lang.dialog.cross_tab_sync, 'tmd-settings-label');
+      let cross_tab_input = $element(cross_tab_row, 'input', null, 'checkbox', 'tmd-switch');
+      cross_tab_input.checked = await GM_getValue('cross_tab_sync', true);
+      cross_tab_input.title = lang.dialog.cross_tab_sync_hint || '';
+      cross_tab_input.onchange = () => {
+        GM_setValue('cross_tab_sync', cross_tab_input.checked);
+        TabSync.refresh();
+      };
+
       let bulk = $element(dialog, 'div', null, null, 'tmd-settings-section');
       $element(bulk, 'div', null, lang.dialog.bulk_section, 'tmd-settings-field-label');
 
@@ -1095,12 +1294,14 @@ const TMD = (function () {
         await savePositive(hard_cap_input, 'bulk_hard_cap');
         await savePositive(zip_conc_input, 'zip_fetch_concurrency');
         await GM_setValue('bulk_persist_retry', persist_input.checked);
+        await GM_setValue('cross_tab_sync', cross_tab_input.checked);
         await savePositive(bulk_files_input, 'bulk_zip_max_files');
         await savePositive(bulk_mb_input, 'bulk_zip_max_mb');
         await GM_setValue('bulk_scrape_limit_enabled', bulk_limit_enable_input.checked);
         await savePositive(bulk_limit_input, 'bulk_scrape_limit');
         await GM_setValue('bulk_manual_scroll', bulk_manual_input.checked);
         await GM_setValue('bulk_stream_download', bulk_stream_input.checked);
+        await TabSync.refresh();
         await TMD.downloader.refreshLimits();
         wapper.remove();
       };
@@ -1233,62 +1434,72 @@ const TMD = (function () {
     },
     fetchBuffer: async function (url) {
       let timeoutMs = await getTimeoutMs();
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        let cancelTimer = bgTimeout(() => {
-          if (settled) return;
-          settled = true;
-          reject(new Error('TIMEOUT'));
-        }, timeoutMs);
-        const done = (fn, arg) => {
-          if (settled) return;
-          settled = true;
-          cancelTimer();
-          fn(arg);
-        };
-        GM_xmlhttpRequest({
-          method: 'GET',
-          url: url,
-          responseType: 'arraybuffer',
-          timeout: timeoutMs,
-          onload: r => {
-            if (r.status >= 200 && r.status < 300) done(resolve, r.response);
-            else done(reject, new Error('HTTP_' + r.status));
-          },
-          onerror: () => done(reject, new Error('NETWORK')),
-          ontimeout: () => done(reject, new Error('TIMEOUT'))
+      await TabSync.acquire('fetch');
+      try {
+        return await new Promise((resolve, reject) => {
+          let settled = false;
+          let cancelTimer = bgTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(new Error('TIMEOUT'));
+          }, timeoutMs);
+          const done = (fn, arg) => {
+            if (settled) return;
+            settled = true;
+            cancelTimer();
+            fn(arg);
+          };
+          GM_xmlhttpRequest({
+            method: 'GET',
+            url: url,
+            responseType: 'arraybuffer',
+            timeout: timeoutMs,
+            onload: r => {
+              if (r.status >= 200 && r.status < 300) done(resolve, r.response);
+              else done(reject, new Error('HTTP_' + r.status));
+            },
+            onerror: () => done(reject, new Error('NETWORK')),
+            ontimeout: () => done(reject, new Error('TIMEOUT'))
+          });
         });
-      });
+      } finally {
+        TabSync.release('fetch');
+      }
     },
     saveBlob: async function (blob, name) {
       let timeoutMs = await getTimeoutMs();
-      return new Promise((resolve, reject) => {
-        let url = URL.createObjectURL(blob);
-        let settled = false;
-        let cancelTimer = bgTimeout(() => {
-          if (settled) return;
-          settled = true;
-          URL.revokeObjectURL(url);
-          reject(new Error('TIMEOUT'));
-        }, timeoutMs);
-        const finish = (fn, arg) => {
-          if (settled) return;
-          settled = true;
-          cancelTimer();
-          URL.revokeObjectURL(url);
-          fn(arg);
-        };
-        acquireBgKeepAlive();
-        GM_download({
-          url: url,
-          name: name,
-          onload: () => finish(resolve),
-          onerror: result => finish(reject, result || new Error('DOWNLOAD_FAILED')),
-          ontimeout: result => finish(reject, result || new Error('TIMEOUT'))
+      await TabSync.acquire('download');
+      try {
+        return await new Promise((resolve, reject) => {
+          let url = URL.createObjectURL(blob);
+          let settled = false;
+          let cancelTimer = bgTimeout(() => {
+            if (settled) return;
+            settled = true;
+            URL.revokeObjectURL(url);
+            reject(new Error('TIMEOUT'));
+          }, timeoutMs);
+          const finish = (fn, arg) => {
+            if (settled) return;
+            settled = true;
+            cancelTimer();
+            URL.revokeObjectURL(url);
+            fn(arg);
+          };
+          acquireBgKeepAlive();
+          GM_download({
+            url: url,
+            name: name,
+            onload: () => finish(resolve),
+            onerror: result => finish(reject, result || new Error('DOWNLOAD_FAILED')),
+            ontimeout: result => finish(reject, result || new Error('TIMEOUT'))
+          });
+        }).finally(() => {
+          releaseBgKeepAlive();
         });
-      }).finally(() => {
-        releaseBgKeepAlive();
-      });
+      } finally {
+        TabSync.release('download');
+      }
     },
     bulk: (function () {
       let bar, fab, statusEl, fabStatusEl, startBtn, stopBtn, hideBtn, optsEl;
@@ -1301,15 +1512,28 @@ const TMD = (function () {
       let manualProceed = false;
 
       function setStatus(text) {
-        if (statusEl) statusEl.textContent = text || '';
+        let line = text || '';
+        if (line) {
+          let s = TabSync.summary();
+          if (s.enabled && s.peers > 0) {
+            let peerLine = (lang.bulk.peers || '+{n} other tab(s)')
+              .replace('{n}', String(s.peers));
+            if (s.peerBulk > 0) {
+              peerLine += ' · ' + (lang.bulk.peers_bulk || '{n} also bulk-downloading')
+                .replace('{n}', String(s.peerBulk));
+            }
+            line += ' | ' + peerLine;
+          }
+        }
+        if (statusEl) statusEl.textContent = line;
         if (fab) {
           let base = lang && lang.bulk ? lang.bulk.show_title : 'Show bulk download panel';
-          fab.title = text ? (base + ' - ' + text) : base;
+          fab.title = line ? (base + ' - ' + line) : base;
           fab.setAttribute('aria-label', fab.title);
         }
         if (fabStatusEl) {
-          fabStatusEl.textContent = text ? '•' : '';
-          fabStatusEl.style.display = text && running ? '' : 'none';
+          fabStatusEl.textContent = line ? '•' : '';
+          fabStatusEl.style.display = line && running ? '' : 'none';
         }
       }
 
@@ -1364,6 +1588,7 @@ const TMD = (function () {
         if (fab) fab.classList.toggle('tmd-bulk-fab-running', isRunning);
         if (isRunning && !wasRunning) acquireBgKeepAlive();
         else if (!isRunning && wasRunning) releaseBgKeepAlive();
+        TabSync.setBulk(isRunning, isMediaPage() ? mediaPageUser() : '');
         if (!isRunning) updateStartLabel();
       }
 
@@ -1435,7 +1660,13 @@ const TMD = (function () {
 
       async function downloadOneLoose(status_id, timeoutSec) {
         await bulkHumanPace();
-        let resolved = await TMD.resolveTweetMedia(status_id);
+        await TabSync.acquire('fetch');
+        let resolved;
+        try {
+          resolved = await TMD.resolveTweetMedia(status_id);
+        } finally {
+          TabSync.release('fetch');
+        }
         let fileCount = resolved.files.length;
         if (!fileCount) throw new Error('MEDIA_NOT_FOUND');
         let ok = await new Promise(resolve => {
@@ -2037,6 +2268,7 @@ const TMD = (function () {
           let maxMb = opts.maxMb || LIMIT_DEFAULTS.bulk_zip_max_mb;
           let maxBytes = maxMb * 1024 * 1024;
           let configuredConc = await getPositiveInt('zip_fetch_concurrency', LIMIT_DEFAULTS.zip_fetch_concurrency);
+          configuredConc = await TabSync.sharedZipConcurrency(configuredConc);
           let activeConc = configuredConc;
           let maxRetry = await getPositiveInt('download_max_retries', LIMIT_DEFAULTS.download_max_retries);
           let recoverAfter = await getPositiveInt('download_recover_after', LIMIT_DEFAULTS.download_recover_after);
@@ -2151,7 +2383,13 @@ const TMD = (function () {
                 } else {
                   await bulkHumanPace({min: 55, max: 210});
                 }
-                let resolved = await TMD.resolveTweetMedia(status_id);
+                await TabSync.acquire('fetch');
+                let resolved;
+                try {
+                  resolved = await TMD.resolveTweetMedia(status_id);
+                } finally {
+                  TabSync.release('fetch');
+                }
                 let buffers = await Promise.all(resolved.files.map(async (file, idx) => {
                   await humanPause(15 + idx * 45, 70 + idx * 100);
                   let buf = await fetchBufferRetry(file.url);
@@ -2299,7 +2537,12 @@ const TMD = (function () {
             this.update();
             return;
           }
-          await this.start(task);
+          await TabSync.acquire('download');
+          try {
+            await this.start(task);
+          } finally {
+            TabSync.release('download');
+          }
           if (tasks.length > 0) {
             // If concurrency was restored mid-run, fill spare worker slots first.
             this.pump();
@@ -2397,7 +2640,7 @@ const TMD = (function () {
         download: 'Download', completed: 'Download Completed', settings: 'Settings',
         dialog: {
           title: 'Download Settings', save: 'Save', save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', show_sensitive: 'Always show sensitive content', pattern: 'File Name Pattern',
-          limits_section: 'Download limits', download_max_threads: 'Concurrent downloads', download_max_retries: 'Retries per file', download_throttle_after: 'Slow down after N errors', download_throttle_after_hint: 'After this many download errors, concurrency drops to 1.', download_recover_after: 'Restore speed after N successes', download_recover_after_hint: 'After this many successful downloads in a row, concurrency returns to normal.', download_timeout_sec: 'Download timeout (seconds)', download_timeout_sec_hint: 'Give up on a hung download/fetch after this many seconds so the bulk run can continue.', bulk_hard_cap: 'Max items per bulk run', zip_fetch_concurrency: 'ZIP fetch concurrency', zip_fetch_concurrency_hint: 'How many tweets to resolve/fetch in parallel while building ZIPs. Higher is faster; too high may rate-limit.', bulk_persist_retry: 'Keep retrying until done', bulk_persist_retry_hint: 'Soft failures (timeouts, rate limits) are retried with backoff until they succeed or you press Stop. Deleted/missing media is still skipped. Turn off to finish with whatever succeeded after normal retries.',
+          limits_section: 'Download limits', download_max_threads: 'Concurrent downloads', download_max_retries: 'Retries per file', download_throttle_after: 'Slow down after N errors', download_throttle_after_hint: 'After this many download errors, concurrency drops to 1.', download_recover_after: 'Restore speed after N successes', download_recover_after_hint: 'After this many successful downloads in a row, concurrency returns to normal.', download_timeout_sec: 'Download timeout (seconds)', download_timeout_sec_hint: 'Give up on a hung download/fetch after this many seconds so the bulk run can continue.', bulk_hard_cap: 'Max items per bulk run', zip_fetch_concurrency: 'ZIP fetch concurrency', zip_fetch_concurrency_hint: 'How many tweets to resolve/fetch in parallel while building ZIPs. Higher is faster; too high may rate-limit.', bulk_persist_retry: 'Keep retrying until done', bulk_persist_retry_hint: 'Soft failures (timeouts, rate limits) are retried with backoff until they succeed or you press Stop. Deleted/missing media is still skipped. Turn off to finish with whatever succeeded after normal retries.', cross_tab_sync: 'Coordinate across tabs', cross_tab_sync_hint: 'Share download/fetch limits across open X tabs. Prevents two media-page bulk runs from each using full concurrency. Status shows other active tabs.',
           bulk_section: 'Bulk media page', bulk_zip: 'Download as ZIP', bulk_zip_chunk: 'Split ZIP into chunks', bulk_zip_unchunked_warn: 'One very large ZIP uses more RAM while packing. Prefer chunks on low-memory machines.', bulk_zip_max_files: 'Max files per ZIP', bulk_zip_max_mb: 'Max MB per ZIP', bulk_scrape_limit_enabled: 'Limit scrape count', bulk_scrape_limit: 'Scrape limit', bulk_redownload: 'Also re-download already completed', bulk_manual_scroll: 'I\'ll scroll myself', bulk_stream_download: 'Download while scrolling', bulk_stream_download_hint: 'Loose downloads only. Starts saving as soon as media is found during auto/manual scroll. Hidden when ZIP is on.'
         },
         bulk: {
@@ -2410,6 +2653,8 @@ const TMD = (function () {
           scrolling: 'Scrolling… {n}/{limit} found', scrolling_unlimited: 'Scrolling… {n} found',
           watching: 'Scroll freely… {n}/{limit} found - click Download when ready', watching_unlimited: 'Scroll freely… {n} found - click Download when ready',
           stream_progress: 'DL {done}/{total} (failed {failed}, queued {queued})',
+          peers: '+{n} other tab(s)',
+          peers_bulk: '{n} also bulk-downloading',
           nothing: 'Nothing to download', stopping: 'Stopping…',
           waiting: 'Waiting {sec}s…',
           retrying: '{n} to retry',
