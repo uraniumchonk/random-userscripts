@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     2.10
+// @version     2.11
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
@@ -731,7 +731,7 @@ const TMD = (function () {
           status_id = pathStatus[1];
         }
       }
-      let btn_group = article.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions');
+        let btn_group = article.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions');
       // Photo/video lightbox: player is often outside the article; actions/share still live here.
       if (!media && lightbox && status_id === lightbox[1]) {
         media = btn_group || article.querySelector('div[role="group"]');
@@ -758,27 +758,27 @@ const TMD = (function () {
         return;
       }
       btn_share = btn_share.parentNode;
-      let btn_down = btn_share.cloneNode(true);
+        let btn_down = btn_share.cloneNode(true);
       let btn_el = btn_down.querySelector('button');
       if (btn_el) btn_el.removeAttribute('disabled');
-      if (is_tweetdeck) {
-        btn_down.firstElementChild.innerHTML = '<svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + this.svg + '</svg>';
-        btn_down.firstElementChild.removeAttribute('rel');
+        if (is_tweetdeck) {
+          btn_down.firstElementChild.innerHTML = '<svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + this.svg + '</svg>';
+          btn_down.firstElementChild.removeAttribute('rel');
         btn_down.classList.replace('pull-left', 'pull-right');
-      } else {
+        } else {
         let svg = btn_down.querySelector('svg');
         if (svg) svg.innerHTML = this.svg;
-      }
+        }
       let is_exist = historyHas(status_id);
-      this.status(btn_down, 'tmd-down');
-      this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
+        this.status(btn_down, 'tmd-down');
+        this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
       btn_down.dataset.statusId = status_id;
-      btn_group.insertBefore(btn_down, btn_share.nextSibling);
-      btn_down.onclick = () => this.click(btn_down, status_id, is_exist);
+        btn_group.insertBefore(btn_down, btn_share.nextSibling);
+        btn_down.onclick = () => this.click(btn_down, status_id, is_exist);
       article.dataset.detected = 'true';
-      if (show_sensitive) {
-        let btn_show = article.querySelector('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span');
-        if (btn_show) btn_show.click();
+        if (show_sensitive) {
+          let btn_show = article.querySelector('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span');
+          if (btn_show) btn_show.click();
       }
       let imgs = article.querySelectorAll('a[href*="/photo/"]');
       if (imgs.length > 1) {
@@ -800,19 +800,19 @@ const TMD = (function () {
     addButtonToMedia: function(listitems) {
       listitems.forEach(li => {
         try {
-          if (li.dataset.detected) return;
+        if (li.dataset.detected) return;
           let status_link = li.querySelector('a[href*="/status/"]');
           if (!status_link) return;
           let status_id = statusIdFromHref(status_link.href);
           if (!status_id) return;
           let is_exist = historyHas(status_id);
-          let btn_down = document.createElement('div');
+        let btn_down = document.createElement('div');
           btn_down.innerHTML = overlayButtonHtml(this.svg);
-          btn_down.classList.add('tmd-down', 'tmd-media');
+        btn_down.classList.add('tmd-down', 'tmd-media');
           btn_down.dataset.statusId = status_id;
-          this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
+        this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
           if (getComputedStyle(li).position === 'static') li.style.position = 'relative';
-          li.appendChild(btn_down);
+        li.appendChild(btn_down);
           btn_down.onclick = e => {
             e.preventDefault();
             e.stopPropagation();
@@ -2040,6 +2040,22 @@ const TMD = (function () {
         );
       }
 
+      // X timeline hard-stop (rate limit / fetch fail): "Something went wrong. Try reloading." + Retry.
+      // Do not click Retry - treat as end of this collect pass.
+      function isFeedLoadError() {
+        let col = document.querySelector('[data-testid="primaryColumn"]');
+        if (!col) return false;
+        let text = (col.innerText || col.textContent || '');
+        if (!/something went wrong/i.test(text)) return false;
+        if (/try reloading/i.test(text)) return true;
+        let controls = col.querySelectorAll('button, [role="button"]');
+        for (let i = 0; i < controls.length; i++) {
+          let t = (controls[i].textContent || '').replace(/\s+/g, ' ').trim();
+          if (/^(retry|try again)$/i.test(t) || /retry|try again|reload/i.test(t) && t.length < 24) return true;
+        }
+        return false;
+      }
+
       function findMediaFilterMenuItem(filter) {
         let labels = filter === 'photo'
           ? ['photos', 'photo', 'bilder', 'fotos', 'images']
@@ -2181,15 +2197,28 @@ const TMD = (function () {
         scrollToY(root, 0);
         await sleep(jitter(320));
         // Only "no new status IDs" counts as idle. Scroll-height jitter must not reset this.
-        // Stay patient: X often pauses loading mid-grid before the next chunk arrives.
+        // Stay patient when no loader was seen (X often pauses mid-feed). After a real
+        // loader cycle, end sooner. Feed error UI ends the pass immediately.
         let noNewIdRounds = 0;
         let endConfirm = 0;
         let stableBottomHeight = -1;
-        const END_CONFIRM_NEED = 5;
-        const MAX_NO_NEW = 14;
+        let sawLoaderThisPass = false;
+
+        const endNeed = () => (sawLoaderThisPass ? 2 : 5);
+        const maxNoNew = () => (sawLoaderThisPass ? 8 : 14);
+
+        const noteLoader = () => {
+          if (isLoadingMore()) sawLoaderThisPass = true;
+        };
 
         while (!abort && ids.length < limit) {
           root = getScrollRoot();
+          if (isFeedLoadError()) {
+            onProgress(ids.length);
+            setStatus((lang.bulk.feed_error_end || 'Feed error - ending this pass ({n} found)')
+              .replace('{n}', String(ids.length)));
+            break;
+          }
           let before = ids.length;
           scanIds(seen, ids, onNewId);
           if (ids.length > limit) ids.length = limit;
@@ -2208,6 +2237,8 @@ const TMD = (function () {
           let waitedForLoader = false;
           for (let i = 0; i < 10 && !abort; i++) {
             await sleep(jitter(220, 0.4));
+            if (isFeedLoadError()) break;
+            noteLoader();
             scanIds(seen, ids, onNewId);
             if (ids.length > limit) ids.length = limit;
             if (ids.length > before) {
@@ -2216,10 +2247,17 @@ const TMD = (function () {
             }
             if (isLoadingMore() && i < 8) {
               waitedForLoader = true;
+              sawLoaderThisPass = true;
               continue;
             }
             // Wait longer before assuming "quiet" - loader often appears late.
             if (!isLoadingMore() && i >= 5) break;
+          }
+          if (isFeedLoadError()) {
+            onProgress(ids.length);
+            setStatus((lang.bulk.feed_error_end || 'Feed error - ending this pass ({n} found)')
+              .replace('{n}', String(ids.length)));
+            break;
           }
           onProgress(ids.length);
           if (ids.length >= limit) break;
@@ -2235,7 +2273,15 @@ const TMD = (function () {
 
           noNewIdRounds += 1;
           scrollToY(root, getScrollHeight(root));
+          noteLoader();
           await sleep(jitter(waitedForLoader || isLoadingMore() ? 700 : 450, 0.4));
+          if (isFeedLoadError()) {
+            onProgress(ids.length);
+            setStatus((lang.bulk.feed_error_end || 'Feed error - ending this pass ({n} found)')
+              .replace('{n}', String(ids.length)));
+            break;
+          }
+          noteLoader();
           scanIds(seen, ids, onNewId);
           if (ids.length > limit) ids.length = limit;
           onProgress(ids.length);
@@ -2248,6 +2294,7 @@ const TMD = (function () {
 
           let atBottom = isNearBottom(root, 280);
           let loading = isLoadingMore();
+          if (loading) sawLoaderThisPass = true;
           let h = getScrollHeight(root);
           if (atBottom && !loading) {
             if (stableBottomHeight >= 0 && Math.abs(h - stableBottomHeight) < 60) {
@@ -2258,6 +2305,12 @@ const TMD = (function () {
             }
             // Pause between confirms so a late page can still arrive.
             await sleep(jitter(450, 0.4));
+            if (isFeedLoadError()) {
+              onProgress(ids.length);
+              setStatus((lang.bulk.feed_error_end || 'Feed error - ending this pass ({n} found)')
+                .replace('{n}', String(ids.length)));
+              break;
+            }
             scanIds(seen, ids, onNewId);
             if (ids.length > before) {
               noNewIdRounds = 0;
@@ -2271,13 +2324,13 @@ const TMD = (function () {
             if (!atBottom) stableBottomHeight = -1;
           }
 
-          if (endConfirm >= END_CONFIRM_NEED) break;
+          if (endConfirm >= endNeed()) break;
           if (!atBottom) {
             scrollByY(root, randInt(2400, 3600));
             await sleep(jitter(300, 0.4));
             continue;
           }
-          if (noNewIdRounds >= MAX_NO_NEW) break;
+          if (noNewIdRounds >= maxNoNew()) break;
         }
         return ids;
       }
@@ -3046,7 +3099,7 @@ const TMD = (function () {
           let task = tasks.shift();
           if (!task) {
             thread -= 1;
-            this.update();
+          this.update();
             return;
           }
           await TabSync.acquire('download');
@@ -3090,7 +3143,7 @@ const TMD = (function () {
                     max_thread = configured_max_thread;
                     success_streak = 0;
                   }
-                  task.onload();
+                task.onload();
                 });
               },
               onerror: result => {
@@ -3165,6 +3218,7 @@ const TMD = (function () {
           more_show: 'More for this run', more_hide: 'Less options',
           scope: 'Media', scope_both: 'Both', scope_video: 'Videos', scope_photo: 'Photos',
           pass_videos: 'Videos… {n} found', pass_photos: 'Photos… {n} found',
+          feed_error_end: 'Feed error - ending this pass ({n} found)',
           opts_hint: 'These options apply to this run only. Defaults come from Settings.',
           opts_hint_manual: 'Scroll until you reach the bottom (or your limit). The count updates live - then click Download N found. Manual mode collects the current media filter only.',
           opts_hint_stream: 'Loose mode: downloads start as items are found while scrolling. Click Done scrolling when finished (manual), or wait for auto-scroll to end.',
