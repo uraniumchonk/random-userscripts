@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     2.08
+// @version     2.10
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
@@ -86,6 +86,18 @@ const TMD = (function () {
       history.push(status_id);
       historySet.add(status_id);
     }
+  }
+
+  function historyRemove(status_id) {
+    if (!historyHas(status_id)) return false;
+    history = history.filter(id => id !== status_id);
+    historySet.delete(status_id);
+    return true;
+  }
+
+  async function historyPersist() {
+    await GM_setValue('download_history', Array.isArray(history) ? history : []);
+    syncHistorySet();
   }
 
   function overlayButtonHtml(svg) {
@@ -595,6 +607,37 @@ const TMD = (function () {
     return m ? m[1] : 'user';
   }
 
+  // Grid = old media mosaic (listitems). Feed = new timeline-style /media.
+  function detectMediaLayout() {
+    if (document.querySelector('li[role="listitem"] a[href*="/status/"]')) return 'grid';
+    if (document.querySelector('article a[href*="/status/"]')) return 'feed';
+    // Empty or still loading: prefer feed on modern /media (grid may return later).
+    return 'feed';
+  }
+
+  function getMediaFilter() {
+    try {
+      let f = new URL(location.href).searchParams.get('filter');
+      if (f === 'photo' || f === 'video') return f;
+    } catch (e) { /* ignore */ }
+    // Bare /media defaults to videos on the new layout.
+    return 'video';
+  }
+
+  function mediaFilterUrl(user, filter) {
+    let base = '/' + user + '/media';
+    if (filter === 'photo') return base + '?filter=photo';
+    if (filter === 'video') return base + '?filter=video';
+    return base;
+  }
+
+  function mediaFilterMatches(filter) {
+    let current = getMediaFilter();
+    if (filter === 'photo') return current === 'photo';
+    // video or default bare URL
+    return current === 'video';
+  }
+
   return {
     init: async function () {
       await this.downloader.refreshLimits();
@@ -1057,171 +1100,146 @@ const TMD = (function () {
         parent.appendChild(el);
         return el;
       };
+
+      const makeSection = (parent, titleText, opts) => {
+        opts = opts || {};
+        let section = $element(parent, 'div', null, null, 'tmd-settings-section');
+        let head = $element(section, 'button', null, null, 'tmd-settings-section-head');
+        head.type = 'button';
+        let titleEl = $element(head, 'span', null, titleText, 'tmd-settings-section-title');
+        let chevron = $element(head, 'span', null, opts.collapsible ? '' : '', 'tmd-settings-section-chevron');
+        let body = $element(section, 'div', null, null, 'tmd-settings-section-body');
+        if (opts.hint) $element(body, 'div', null, opts.hint, 'tmd-settings-hint');
+        if (opts.collapsible) {
+          let open = !!opts.open;
+          const apply = () => {
+            body.style.display = open ? '' : 'none';
+            chevron.textContent = open ? '' : '▸';
+            head.setAttribute('aria-expanded', open ? 'true' : 'false');
+          };
+          apply();
+          head.onclick = () => {
+            open = !open;
+            if (opts.persistKey) GM_setValue(opts.persistKey, open);
+            apply();
+          };
+        } else {
+          chevron.style.display = 'none';
+          head.style.cursor = 'default';
+          head.classList.add('tmd-settings-section-head-static');
+          head.onclick = e => { e.preventDefault(); };
+        }
+        return {section: section, body: body, head: head};
+      };
+
+      const makeToggleRow = (parent, labelText, checked, title) => {
+        let row = $element(parent, 'label', null, null, 'tmd-settings-row');
+        $element(row, 'span', null, labelText, 'tmd-settings-label');
+        let input = $element(row, 'input', null, 'checkbox', 'tmd-switch');
+        input.checked = !!checked;
+        if (title) input.title = title;
+        return input;
+      };
+
+      const makeNumberRow = (parent, labelText, value, min, title) => {
+        let row = $element(parent, 'label', null, null, 'tmd-settings-row');
+        $element(row, 'span', null, labelText, 'tmd-settings-label');
+        let input = $element(row, 'input', null, value, 'tmd-settings-number');
+        input.type = 'number';
+        input.min = String(min != null ? min : 1);
+        if (title) input.title = title;
+        return input;
+      };
+
       let wapper = $element(document.body, 'div', null, null, 'tmd-settings-backdrop');
       let wapper_close;
-      wapper.onmousedown = e => {
-        wapper_close = e.target === wapper;
-      };
+      wapper.onmousedown = e => { wapper_close = e.target === wapper; };
       wapper.onmouseup = e => {
         if (wapper_close && e.target === wapper) wapper.remove();
       };
       let dialog = $element(wapper, 'div', null, null, 'tmd-settings');
       let header = $element(dialog, 'div', null, null, 'tmd-settings-header');
-      let title = $element(header, 'h3', null, lang.dialog.title, 'tmd-settings-title');
+      $element(header, 'h3', null, lang.dialog.title, 'tmd-settings-title');
       let btn_save = $element(header, 'button', null, lang.dialog.save, 'tmd-btn');
       btn_save.type = 'button';
 
-      let options = $element(dialog, 'div', null, null, 'tmd-settings-section');
-      let save_history_row = $element(options, 'label', null, null, 'tmd-settings-row');
-      let save_history_text = $element(save_history_row, 'span', null, lang.dialog.save_history, 'tmd-settings-label');
-      let save_history_actions = $element(save_history_row, 'span', null, null, 'tmd-settings-actions');
-      let clear_history = $element(save_history_actions, 'button', null, lang.dialog.clear_history.replace(/^\(|\)$/g, '') || lang.dialog.clear_history, 'tmd-btn-ghost');
-      clear_history.type = 'button';
-      let save_history_input = $element(save_history_actions, 'input', null, 'checkbox', 'tmd-switch');
-      save_history_input.checked = await GM_getValue('save_history', true);
-      save_history_input.onchange = () => {
-        GM_setValue('save_history', save_history_input.checked);
+      let tabs = $element(dialog, 'div', null, null, 'tmd-settings-tabs');
+      let tab_options = $element(tabs, 'button', null, lang.dialog.tab_options || 'Options', 'tmd-settings-tab');
+      tab_options.type = 'button';
+      let tab_history = $element(tabs, 'button', null, '', 'tmd-settings-tab');
+      tab_history.type = 'button';
+      const updateHistoryTabLabel = () => {
+        let n = Array.isArray(history) ? history.length : 0;
+        tab_history.textContent = (lang.dialog.tab_history || 'History') + ' (' + n + ')';
       };
-      clear_history.onclick = e => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (confirm(lang.dialog.clear_confirm)) {
-          history = [];
-          syncHistorySet();
-          GM_setValue('download_history', []);
-        }
-      };
+      updateHistoryTabLabel();
 
-      let show_sensitive_row = $element(options, 'label', null, null, 'tmd-settings-row');
-      $element(show_sensitive_row, 'span', null, lang.dialog.show_sensitive, 'tmd-settings-label');
-      let show_sensitive_input = $element(show_sensitive_row, 'input', null, 'checkbox', 'tmd-switch');
-      show_sensitive_input.checked = await GM_getValue('show_sensitive', false);
+      let page_options = $element(dialog, 'div', null, null, 'tmd-settings-page');
+      let page_history = $element(dialog, 'div', null, null, 'tmd-settings-page');
+      page_history.style.display = 'none';
+
+      const showPage = (name) => {
+        let onOptions = name === 'options';
+        page_options.style.display = onOptions ? '' : 'none';
+        page_history.style.display = onOptions ? 'none' : '';
+        btn_save.style.display = onOptions ? '' : 'none';
+        tab_options.classList.toggle('active', onOptions);
+        tab_history.classList.toggle('active', !onOptions);
+      };
+      tab_options.onclick = () => showPage('options');
+      tab_history.onclick = () => showPage('history');
+      tab_options.classList.add('active');
+
+      // -- Options: General --
+      let general = makeSection(page_options, lang.dialog.general_section || 'General');
+      let save_history_input = makeToggleRow(general.body, lang.dialog.save_history, await GM_getValue('save_history', true));
+      save_history_input.onchange = () => GM_setValue('save_history', save_history_input.checked);
+      let show_sensitive_input = makeToggleRow(general.body, lang.dialog.show_sensitive, await GM_getValue('show_sensitive', false));
       show_sensitive_input.onchange = () => {
         show_sensitive = show_sensitive_input.checked;
         GM_setValue('show_sensitive', show_sensitive);
       };
-
-      let limits = $element(dialog, 'div', null, null, 'tmd-settings-section');
-      $element(limits, 'div', null, lang.dialog.limits_section, 'tmd-settings-field-label');
-
-      let threads_row = $element(limits, 'label', null, null, 'tmd-settings-row');
-      $element(threads_row, 'span', null, lang.dialog.download_max_threads, 'tmd-settings-label');
-      let threads_input = $element(threads_row, 'input', null, await getPositiveInt('download_max_threads', LIMIT_DEFAULTS.download_max_threads), 'tmd-settings-number');
-      threads_input.type = 'number';
-      threads_input.min = '1';
-
-      let retries_row = $element(limits, 'label', null, null, 'tmd-settings-row');
-      $element(retries_row, 'span', null, lang.dialog.download_max_retries, 'tmd-settings-label');
-      let retries_input = $element(retries_row, 'input', null, await getPositiveInt('download_max_retries', LIMIT_DEFAULTS.download_max_retries), 'tmd-settings-number');
-      retries_input.type = 'number';
-      retries_input.min = '1';
-
-      let throttle_row = $element(limits, 'label', null, null, 'tmd-settings-row');
-      $element(throttle_row, 'span', null, lang.dialog.download_throttle_after, 'tmd-settings-label');
-      let throttle_input = $element(throttle_row, 'input', null, await getPositiveInt('download_throttle_after', LIMIT_DEFAULTS.download_throttle_after), 'tmd-settings-number');
-      throttle_input.type = 'number';
-      throttle_input.min = '1';
-      throttle_input.title = lang.dialog.download_throttle_after_hint || '';
-
-      let recover_row = $element(limits, 'label', null, null, 'tmd-settings-row');
-      $element(recover_row, 'span', null, lang.dialog.download_recover_after, 'tmd-settings-label');
-      let recover_input = $element(recover_row, 'input', null, await getPositiveInt('download_recover_after', LIMIT_DEFAULTS.download_recover_after), 'tmd-settings-number');
-      recover_input.type = 'number';
-      recover_input.min = '1';
-      recover_input.title = lang.dialog.download_recover_after_hint || '';
-
-      let timeout_row = $element(limits, 'label', null, null, 'tmd-settings-row');
-      $element(timeout_row, 'span', null, lang.dialog.download_timeout_sec, 'tmd-settings-label');
-      let timeout_input = $element(timeout_row, 'input', null, await getPositiveInt('download_timeout_sec', LIMIT_DEFAULTS.download_timeout_sec), 'tmd-settings-number');
-      timeout_input.type = 'number';
-      timeout_input.min = '10';
-      timeout_input.title = lang.dialog.download_timeout_sec_hint || '';
-
-      let hard_cap_row = $element(limits, 'label', null, null, 'tmd-settings-row');
-      $element(hard_cap_row, 'span', null, lang.dialog.bulk_hard_cap, 'tmd-settings-label');
-      let hard_cap_input = $element(hard_cap_row, 'input', null, await getPositiveInt('bulk_hard_cap', LIMIT_DEFAULTS.bulk_hard_cap), 'tmd-settings-number');
-      hard_cap_input.type = 'number';
-      hard_cap_input.min = '1';
-
-      let zip_conc_row = $element(limits, 'label', null, null, 'tmd-settings-row');
-      $element(zip_conc_row, 'span', null, lang.dialog.zip_fetch_concurrency, 'tmd-settings-label');
-      let zip_conc_input = $element(zip_conc_row, 'input', null, await getPositiveInt('zip_fetch_concurrency', LIMIT_DEFAULTS.zip_fetch_concurrency), 'tmd-settings-number');
-      zip_conc_input.type = 'number';
-      zip_conc_input.min = '1';
-      zip_conc_input.title = lang.dialog.zip_fetch_concurrency_hint || '';
-
-      let persist_row = $element(limits, 'label', null, null, 'tmd-settings-row');
-      $element(persist_row, 'span', null, lang.dialog.bulk_persist_retry, 'tmd-settings-label');
-      let persist_input = $element(persist_row, 'input', null, 'checkbox', 'tmd-switch');
-      persist_input.checked = await GM_getValue('bulk_persist_retry', true);
-      persist_input.title = lang.dialog.bulk_persist_retry_hint || '';
-      persist_input.onchange = () => {
-        GM_setValue('bulk_persist_retry', persist_input.checked);
-      };
-
-      let cross_tab_row = $element(limits, 'label', null, null, 'tmd-settings-row');
-      $element(cross_tab_row, 'span', null, lang.dialog.cross_tab_sync, 'tmd-settings-label');
-      let cross_tab_input = $element(cross_tab_row, 'input', null, 'checkbox', 'tmd-switch');
-      cross_tab_input.checked = await GM_getValue('cross_tab_sync', true);
-      cross_tab_input.title = lang.dialog.cross_tab_sync_hint || '';
+      let cross_tab_input = makeToggleRow(
+        general.body,
+        lang.dialog.cross_tab_sync,
+        await GM_getValue('cross_tab_sync', true),
+        lang.dialog.cross_tab_sync_hint || ''
+      );
       cross_tab_input.onchange = () => {
         GM_setValue('cross_tab_sync', cross_tab_input.checked);
         TabSync.refresh();
       };
 
-      let bulk = $element(dialog, 'div', null, null, 'tmd-settings-section');
-      $element(bulk, 'div', null, lang.dialog.bulk_section, 'tmd-settings-field-label');
-
-      let bulk_zip_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
-      $element(bulk_zip_row, 'span', null, lang.dialog.bulk_zip, 'tmd-settings-label');
-      let bulk_zip_input = $element(bulk_zip_row, 'input', null, 'checkbox', 'tmd-switch');
-      bulk_zip_input.checked = await GM_getValue('bulk_zip', true);
-
-      let bulk_chunk_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
-      $element(bulk_chunk_row, 'span', null, lang.dialog.bulk_zip_chunk, 'tmd-settings-label');
-      let bulk_chunk_input = $element(bulk_chunk_row, 'input', null, 'checkbox', 'tmd-switch');
-      bulk_chunk_input.checked = await GM_getValue('bulk_zip_chunk', true);
-
-      let bulk_warn = $element(bulk, 'div', null, lang.dialog.bulk_zip_unchunked_warn, 'tmd-settings-warn');
-
-      let bulk_files_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
-      $element(bulk_files_row, 'span', null, lang.dialog.bulk_zip_max_files, 'tmd-settings-label');
-      let bulk_files_input = $element(bulk_files_row, 'input', null, await getPositiveInt('bulk_zip_max_files', LIMIT_DEFAULTS.bulk_zip_max_files), 'tmd-settings-number');
-      bulk_files_input.type = 'number';
-      bulk_files_input.min = '1';
-
-      let bulk_mb_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
-      $element(bulk_mb_row, 'span', null, lang.dialog.bulk_zip_max_mb, 'tmd-settings-label');
-      let bulk_mb_input = $element(bulk_mb_row, 'input', null, await getPositiveInt('bulk_zip_max_mb', LIMIT_DEFAULTS.bulk_zip_max_mb), 'tmd-settings-number');
-      bulk_mb_input.type = 'number';
-      bulk_mb_input.min = '1';
-
-      let bulk_limit_enable_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
-      $element(bulk_limit_enable_row, 'span', null, lang.dialog.bulk_scrape_limit_enabled, 'tmd-settings-label');
-      let bulk_limit_enable_input = $element(bulk_limit_enable_row, 'input', null, 'checkbox', 'tmd-switch');
-      bulk_limit_enable_input.checked = await GM_getValue('bulk_scrape_limit_enabled', false);
-
-      let bulk_limit_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
-      $element(bulk_limit_row, 'span', null, lang.dialog.bulk_scrape_limit, 'tmd-settings-label');
-      let bulk_limit_input = $element(bulk_limit_row, 'input', null, await getPositiveInt('bulk_scrape_limit', LIMIT_DEFAULTS.bulk_scrape_limit), 'tmd-settings-number');
-      bulk_limit_input.type = 'number';
-      bulk_limit_input.min = '1';
-
-      let bulk_redownload_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
-      $element(bulk_redownload_row, 'span', null, lang.dialog.bulk_redownload, 'tmd-settings-label');
-      let bulk_redownload_input = $element(bulk_redownload_row, 'input', null, 'checkbox', 'tmd-switch');
-      bulk_redownload_input.checked = await GM_getValue('bulk_redownload', false);
-
-      let bulk_manual_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
-      $element(bulk_manual_row, 'span', null, lang.dialog.bulk_manual_scroll, 'tmd-settings-label');
-      let bulk_manual_input = $element(bulk_manual_row, 'input', null, 'checkbox', 'tmd-switch');
-      bulk_manual_input.checked = await GM_getValue('bulk_manual_scroll', false);
-
-      let bulk_stream_row = $element(bulk, 'label', null, null, 'tmd-settings-row');
-      $element(bulk_stream_row, 'span', null, lang.dialog.bulk_stream_download, 'tmd-settings-label');
-      let bulk_stream_input = $element(bulk_stream_row, 'input', null, 'checkbox', 'tmd-switch');
-      bulk_stream_input.checked = await GM_getValue('bulk_stream_download', true);
-      bulk_stream_input.title = lang.dialog.bulk_stream_download_hint || '';
+      // -- Options: Bulk defaults --
+      let bulkSec = makeSection(page_options, lang.dialog.bulk_section, {
+        hint: lang.dialog.bulk_defaults_hint || 'Defaults for the media-page bulk bar.'
+      });
+      let bulk_zip_input = makeToggleRow(bulkSec.body, lang.dialog.bulk_zip, await GM_getValue('bulk_zip', true));
+      let bulk_chunk_input = makeToggleRow(bulkSec.body, lang.dialog.bulk_zip_chunk, await GM_getValue('bulk_zip_chunk', true));
+      let bulk_chunk_row = bulk_chunk_input.closest('.tmd-settings-row');
+      let bulk_warn = $element(bulkSec.body, 'div', null, lang.dialog.bulk_zip_unchunked_warn, 'tmd-settings-warn');
+      let bulk_files_input = makeNumberRow(bulkSec.body, lang.dialog.bulk_zip_max_files, await getPositiveInt('bulk_zip_max_files', LIMIT_DEFAULTS.bulk_zip_max_files), 1);
+      let bulk_files_row = bulk_files_input.closest('.tmd-settings-row');
+      let bulk_mb_input = makeNumberRow(bulkSec.body, lang.dialog.bulk_zip_max_mb, await getPositiveInt('bulk_zip_max_mb', LIMIT_DEFAULTS.bulk_zip_max_mb), 1);
+      let bulk_mb_row = bulk_mb_input.closest('.tmd-settings-row');
+      let bulk_limit_enable_input = makeToggleRow(bulkSec.body, lang.dialog.bulk_scrape_limit_enabled, await GM_getValue('bulk_scrape_limit_enabled', false));
+      let bulk_limit_input = makeNumberRow(bulkSec.body, lang.dialog.bulk_scrape_limit, await getPositiveInt('bulk_scrape_limit', LIMIT_DEFAULTS.bulk_scrape_limit), 1);
+      let bulk_limit_row = bulk_limit_input.closest('.tmd-settings-row');
+      let bulk_redownload_input = makeToggleRow(bulkSec.body, lang.dialog.bulk_redownload, await GM_getValue('bulk_redownload', false));
+      let bulk_manual_input = makeToggleRow(bulkSec.body, lang.dialog.bulk_manual_scroll, await GM_getValue('bulk_manual_scroll', false));
+      let bulk_stream_input = makeToggleRow(
+        bulkSec.body,
+        lang.dialog.bulk_stream_download,
+        await GM_getValue('bulk_stream_download', true),
+        lang.dialog.bulk_stream_download_hint || ''
+      );
+      let bulk_stream_row = bulk_stream_input.closest('.tmd-settings-row');
+      let persist_input = makeToggleRow(
+        bulkSec.body,
+        lang.dialog.bulk_persist_retry,
+        await GM_getValue('bulk_persist_retry', true),
+        lang.dialog.bulk_persist_retry_hint || ''
+      );
 
       const syncBulkUi = () => {
         let zipOn = bulk_zip_input.checked;
@@ -1232,30 +1250,32 @@ const TMD = (function () {
         bulk_limit_row.style.display = bulk_limit_enable_input.checked ? '' : 'none';
         bulk_stream_row.style.display = zipOn ? 'none' : '';
       };
-      bulk_zip_input.onchange = () => {
-        GM_setValue('bulk_zip', bulk_zip_input.checked);
-        syncBulkUi();
-      };
-      bulk_chunk_input.onchange = () => {
-        GM_setValue('bulk_zip_chunk', bulk_chunk_input.checked);
-        syncBulkUi();
-      };
-      bulk_limit_enable_input.onchange = () => {
-        GM_setValue('bulk_scrape_limit_enabled', bulk_limit_enable_input.checked);
-        syncBulkUi();
-      };
-      bulk_redownload_input.onchange = () => {
-        GM_setValue('bulk_redownload', bulk_redownload_input.checked);
-      };
-      bulk_manual_input.onchange = () => {
-        GM_setValue('bulk_manual_scroll', bulk_manual_input.checked);
-      };
-      bulk_stream_input.onchange = () => {
-        GM_setValue('bulk_stream_download', bulk_stream_input.checked);
-      };
+      bulk_zip_input.onchange = () => { GM_setValue('bulk_zip', bulk_zip_input.checked); syncBulkUi(); };
+      bulk_chunk_input.onchange = () => { GM_setValue('bulk_zip_chunk', bulk_chunk_input.checked); syncBulkUi(); };
+      bulk_limit_enable_input.onchange = () => { GM_setValue('bulk_scrape_limit_enabled', bulk_limit_enable_input.checked); syncBulkUi(); };
+      bulk_redownload_input.onchange = () => GM_setValue('bulk_redownload', bulk_redownload_input.checked);
+      bulk_manual_input.onchange = () => GM_setValue('bulk_manual_scroll', bulk_manual_input.checked);
+      bulk_stream_input.onchange = () => GM_setValue('bulk_stream_download', bulk_stream_input.checked);
+      persist_input.onchange = () => GM_setValue('bulk_persist_retry', persist_input.checked);
       syncBulkUi();
 
-      let filename_div = $element(dialog, 'div', null, null, 'tmd-settings-section');
+      // -- Options: Speed & retries (collapsed) --
+      let advOpen = await GM_getValue('settings_advanced_open', false);
+      let speedSec = makeSection(page_options, lang.dialog.limits_section || 'Speed & retries', {
+        collapsible: true,
+        open: !!advOpen,
+        persistKey: 'settings_advanced_open'
+      });
+      let threads_input = makeNumberRow(speedSec.body, lang.dialog.download_max_threads, await getPositiveInt('download_max_threads', LIMIT_DEFAULTS.download_max_threads), 1);
+      let retries_input = makeNumberRow(speedSec.body, lang.dialog.download_max_retries, await getPositiveInt('download_max_retries', LIMIT_DEFAULTS.download_max_retries), 1);
+      let throttle_input = makeNumberRow(speedSec.body, lang.dialog.download_throttle_after, await getPositiveInt('download_throttle_after', LIMIT_DEFAULTS.download_throttle_after), 1, lang.dialog.download_throttle_after_hint || '');
+      let recover_input = makeNumberRow(speedSec.body, lang.dialog.download_recover_after, await getPositiveInt('download_recover_after', LIMIT_DEFAULTS.download_recover_after), 1, lang.dialog.download_recover_after_hint || '');
+      let timeout_input = makeNumberRow(speedSec.body, lang.dialog.download_timeout_sec, await getPositiveInt('download_timeout_sec', LIMIT_DEFAULTS.download_timeout_sec), 10, lang.dialog.download_timeout_sec_hint || '');
+      let hard_cap_input = makeNumberRow(speedSec.body, lang.dialog.bulk_hard_cap, await getPositiveInt('bulk_hard_cap', LIMIT_DEFAULTS.bulk_hard_cap), 1);
+      let zip_conc_input = makeNumberRow(speedSec.body, lang.dialog.zip_fetch_concurrency, await getPositiveInt('zip_fetch_concurrency', LIMIT_DEFAULTS.zip_fetch_concurrency), 1, lang.dialog.zip_fetch_concurrency_hint || '');
+
+      // -- File Name Pattern (unchanged) --
+      let filename_div = $element(page_options, 'div', null, null, 'tmd-settings-section');
       let filename_label = $element(filename_div, 'label', null, lang.dialog.pattern, 'tmd-settings-field-label');
       let filename_input = $element(filename_div, 'textarea', null, await GM_getValue('filename', filename), 'tmd-settings-textarea');
       filename_label.setAttribute('for', 'tmd-filename');
@@ -1280,6 +1300,7 @@ const TMD = (function () {
           filename_input.focus();
         };
       });
+
       btn_save.onclick = async () => {
         await GM_setValue('filename', filename_input.value);
         const savePositive = async (input, key) => {
@@ -1301,10 +1322,185 @@ const TMD = (function () {
         await savePositive(bulk_limit_input, 'bulk_scrape_limit');
         await GM_setValue('bulk_manual_scroll', bulk_manual_input.checked);
         await GM_setValue('bulk_stream_download', bulk_stream_input.checked);
+        await GM_setValue('bulk_zip', bulk_zip_input.checked);
+        await GM_setValue('bulk_zip_chunk', bulk_chunk_input.checked);
+        await GM_setValue('bulk_redownload', bulk_redownload_input.checked);
+        await GM_setValue('save_history', save_history_input.checked);
         await TabSync.refresh();
         await TMD.downloader.refreshLimits();
         wapper.remove();
       };
+
+      // -- History page --
+      const PAGE_SIZE = 50;
+      let histFilter = '';
+      let histPage = 0;
+      let histToolbar = $element(page_history, 'div', null, null, 'tmd-history-toolbar');
+      let histSearch = $element(histToolbar, 'input', null, '', 'tmd-history-search');
+      histSearch.type = 'search';
+      histSearch.placeholder = lang.dialog.history_search || 'Search status ID…';
+      let histMeta = $element(histToolbar, 'div', null, '', 'tmd-history-meta');
+      let histActions = $element(histToolbar, 'div', null, null, 'tmd-history-actions');
+      let btn_export = $element(histActions, 'button', null, lang.dialog.history_export || 'Export', 'tmd-btn-ghost');
+      btn_export.type = 'button';
+      let btn_import = $element(histActions, 'button', null, lang.dialog.history_import || 'Import', 'tmd-btn-ghost');
+      btn_import.type = 'button';
+      let btn_replace = $element(histActions, 'button', null, lang.dialog.history_replace || 'Replace all…', 'tmd-btn-ghost');
+      btn_replace.type = 'button';
+      let btn_clear = $element(histActions, 'button', null, lang.dialog.clear_history.replace(/^\(|\)$/g, '') || 'Clear', 'tmd-btn-ghost');
+      btn_clear.type = 'button';
+      let importFile = $element(histActions, 'input', null, null, 'tmd-history-file');
+      importFile.type = 'file';
+      importFile.accept = 'application/json,.json';
+      importFile.style.display = 'none';
+
+      let histList = $element(page_history, 'div', null, null, 'tmd-history-list');
+      let histPager = $element(page_history, 'div', null, null, 'tmd-history-pager');
+      let btn_prev = $element(histPager, 'button', null, lang.dialog.history_prev || 'Prev', 'tmd-btn-ghost');
+      btn_prev.type = 'button';
+      let histPageLabel = $element(histPager, 'span', null, '', 'tmd-history-page-label');
+      let btn_next = $element(histPager, 'button', null, lang.dialog.history_next || 'Next', 'tmd-btn-ghost');
+      btn_next.type = 'button';
+
+      const filteredIds = () => {
+        let q = histFilter.trim();
+        let src = Array.isArray(history) ? history : [];
+        // newest first for display
+        let idxs = [];
+        for (let i = src.length - 1; i >= 0; i--) {
+          let id = String(src[i]);
+          if (!q || id.indexOf(q) >= 0) idxs.push(i);
+        }
+        return idxs;
+      };
+
+      const renderHistory = () => {
+        let idxs = filteredIds();
+        let total = idxs.length;
+        let pages = Math.max(1, Math.ceil(total / PAGE_SIZE) || 1);
+        if (histPage >= pages) histPage = pages - 1;
+        if (histPage < 0) histPage = 0;
+        let start = histPage * PAGE_SIZE;
+        let slice = idxs.slice(start, start + PAGE_SIZE);
+        histList.innerHTML = '';
+        if (!total) {
+          $element(histList, 'div', null, histFilter
+            ? (lang.dialog.history_empty_filter || 'No matching IDs.')
+            : (lang.dialog.history_empty || 'No download history yet.'), 'tmd-history-empty');
+        } else {
+          slice.forEach(storageIdx => {
+            let id = String(history[storageIdx]);
+            let row = $element(histList, 'div', null, null, 'tmd-history-row');
+            let idEl = $element(row, 'code', null, id, 'tmd-history-id');
+            let open = $element(row, 'a', null, lang.dialog.history_open || 'Open', 'tmd-btn-ghost');
+            open.href = 'https://x.com/i/status/' + id;
+            open.target = '_blank';
+            open.rel = 'noopener noreferrer';
+            let remove = $element(row, 'button', null, lang.dialog.history_remove || 'Remove', 'tmd-btn-ghost');
+            remove.type = 'button';
+            remove.onclick = async () => {
+              if (!historyRemove(id)) return;
+              await historyPersist();
+              document.querySelectorAll('.tmd-down[data-status-id="' + id + '"]').forEach(btn => {
+                TMD.status(btn, 'download', lang.download);
+              });
+              updateHistoryTabLabel();
+              renderHistory();
+            };
+          });
+        }
+        let from = total ? start + 1 : 0;
+        let to = Math.min(start + PAGE_SIZE, total);
+        histMeta.textContent = (lang.dialog.history_showing || 'Showing {from}-{to} of {total}')
+          .replace('{from}', String(from))
+          .replace('{to}', String(to))
+          .replace('{total}', String(total));
+        histPageLabel.textContent = (lang.dialog.history_page || 'Page {n} / {pages}')
+          .replace('{n}', String(histPage + 1))
+          .replace('{pages}', String(pages));
+        btn_prev.disabled = histPage <= 0;
+        btn_next.disabled = histPage >= pages - 1;
+        updateHistoryTabLabel();
+      };
+
+      histSearch.oninput = () => {
+        histFilter = histSearch.value || '';
+        histPage = 0;
+        renderHistory();
+      };
+      btn_prev.onclick = () => { histPage -= 1; renderHistory(); };
+      btn_next.onclick = () => { histPage += 1; renderHistory(); };
+
+      const parseHistoryPayload = (raw) => {
+        let data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (!Array.isArray(data)) throw new Error('NOT_ARRAY');
+        let out = [];
+        for (let i = 0; i < data.length; i++) {
+          let v = data[i];
+          if (v == null) continue;
+          if (typeof v === 'object') throw new Error('BAD_ENTRY');
+          let id = String(v).trim();
+          if (id) out.push(id);
+        }
+        return out;
+      };
+
+      const applyImport = async (ids, replace) => {
+        if (replace) {
+          history = [];
+          syncHistorySet();
+        }
+        ids.forEach(id => historyAdd(id));
+        await historyPersist();
+        histPage = 0;
+        renderHistory();
+      };
+
+      btn_export.onclick = () => {
+        let blob = new Blob([JSON.stringify(Array.isArray(history) ? history : [], null, 2)], {type: 'application/json'});
+        let url = URL.createObjectURL(blob);
+        let a = document.createElement('a');
+        a.href = url;
+        a.download = 'tmd-download-history.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+      };
+
+      let importMode = 'merge';
+      btn_import.onclick = () => { importMode = 'merge'; importFile.value = ''; importFile.click(); };
+      btn_replace.onclick = () => {
+        if (!confirm(lang.dialog.history_replace_confirm || 'Replace all download history with the imported file? This cannot be undone.')) return;
+        importMode = 'replace';
+        importFile.value = '';
+        importFile.click();
+      };
+      importFile.onchange = () => {
+        let file = importFile.files && importFile.files[0];
+        if (!file) return;
+        let reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            let ids = parseHistoryPayload(reader.result);
+            await applyImport(ids, importMode === 'replace');
+          } catch (e) {
+            alert(lang.dialog.history_import_error || 'Import failed: file must be a JSON array of status ID strings.');
+          }
+        };
+        reader.readAsText(file);
+      };
+
+      btn_clear.onclick = async () => {
+        if (!confirm(lang.dialog.clear_confirm)) return;
+        history = [];
+        await historyPersist();
+        histPage = 0;
+        renderHistory();
+      };
+
+      tab_history.addEventListener('click', () => renderHistory());
+      renderHistory();
     },
     fetchJson: async function (status_id) {
       let base_url = `https://${host}/i/api/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId`;
@@ -1503,7 +1699,8 @@ const TMD = (function () {
     },
     bulk: (function () {
       let bar, fab, statusEl, fabStatusEl, startBtn, stopBtn, hideBtn, optsEl;
-      let zipInput, chunkInput, redownloadInput, filesInput, mbInput, limitEnabledInput, limitInput, limitFields, warnEl, chunkFields, manualInput, streamInput;
+      let progressEl, progressFill, moreToggle, morePanel;
+      let zipInput, chunkInput, redownloadInput, filesInput, mbInput, limitEnabledInput, limitInput, limitFields, warnEl, chunkFields, manualInput, streamInput, scopeInput, scopeWrap;
       let running = false;
       let abort = false;
       let collapsed = false;
@@ -1535,6 +1732,30 @@ const TMD = (function () {
           fabStatusEl.textContent = line ? '•' : '';
           fabStatusEl.style.display = line && running ? '' : 'none';
         }
+      }
+
+      function setProgress(done, total, progPhase) {
+        if (!progressEl || !progressFill) return;
+        let d = Number(done) || 0;
+        let t = Number(total) || 0;
+        if (!running || t <= 0) {
+          progressEl.style.display = 'none';
+          progressEl.setAttribute('aria-hidden', 'true');
+          progressEl.removeAttribute('aria-valuenow');
+          progressEl.removeAttribute('aria-valuemax');
+          progressFill.style.width = '0%';
+          progressEl.className = 'tmd-bulk-progress';
+          return;
+        }
+        let pct = Math.max(0, Math.min(100, Math.round((d / t) * 100)));
+        progressEl.style.display = '';
+        progressEl.setAttribute('aria-hidden', 'false');
+        progressEl.setAttribute('role', 'progressbar');
+        progressEl.setAttribute('aria-valuemin', '0');
+        progressEl.setAttribute('aria-valuenow', String(d));
+        progressEl.setAttribute('aria-valuemax', String(t));
+        progressFill.style.width = pct + '%';
+        progressEl.className = 'tmd-bulk-progress' + (progPhase ? ' tmd-bulk-progress-' + progPhase : '');
       }
 
       function applyCollapsed() {
@@ -1582,20 +1803,26 @@ const TMD = (function () {
         if (startBtn) startBtn.disabled = isRunning && !allowStart;
         if (stopBtn) stopBtn.disabled = !isRunning;
         if (hideBtn) hideBtn.disabled = false;
-        [zipInput, chunkInput, redownloadInput, filesInput, mbInput, limitEnabledInput, limitInput, manualInput, streamInput].forEach(el => {
+        [zipInput, chunkInput, redownloadInput, filesInput, mbInput, limitEnabledInput, limitInput, manualInput, streamInput, scopeInput, moreToggle].forEach(el => {
           if (el) el.disabled = isRunning;
         });
         if (fab) fab.classList.toggle('tmd-bulk-fab-running', isRunning);
         if (isRunning && !wasRunning) acquireBgKeepAlive();
         else if (!isRunning && wasRunning) releaseBgKeepAlive();
         TabSync.setBulk(isRunning, isMediaPage() ? mediaPageUser() : '');
-        if (!isRunning) updateStartLabel();
+        if (!isRunning) {
+          setProgress(0, 0);
+          updateStartLabel();
+        }
       }
 
       function syncOptUi() {
         if (!zipInput) return;
         let zipOn = zipInput.checked;
-        if (chunkInput) chunkInput.closest('.tmd-bulk-opt').style.display = zipOn ? '' : 'none';
+        if (chunkInput) {
+          let chunkOpt = chunkInput.closest('.tmd-bulk-opt');
+          if (chunkOpt) chunkOpt.style.display = zipOn ? '' : 'none';
+        }
         if (chunkFields) chunkFields.style.display = zipOn && chunkInput.checked ? '' : 'none';
         if (warnEl) warnEl.style.display = zipOn && !chunkInput.checked ? '' : 'none';
         if (limitFields) limitFields.style.display = limitEnabledInput && limitEnabledInput.checked ? '' : 'none';
@@ -1612,6 +1839,10 @@ const TMD = (function () {
             else hint.textContent = lang.bulk.opts_hint;
           }
         }
+        if (scopeWrap) {
+          let layout = detectMediaLayout();
+          scopeWrap.style.display = layout === 'grid' ? 'none' : '';
+        }
         if (!running) updateStartLabel();
       }
 
@@ -1626,6 +1857,11 @@ const TMD = (function () {
         limitInput.value = await getPositiveInt('bulk_scrape_limit', LIMIT_DEFAULTS.bulk_scrape_limit);
         if (manualInput) manualInput.checked = await GM_getValue('bulk_manual_scroll', false);
         if (streamInput) streamInput.checked = await GM_getValue('bulk_stream_download', true);
+        if (scopeInput) {
+          let scope = await GM_getValue('bulk_media_scope', 'both');
+          if (scope !== 'both' && scope !== 'video' && scope !== 'photo') scope = 'both';
+          scopeInput.value = scope;
+        }
         syncOptUi();
       }
 
@@ -1634,6 +1870,8 @@ const TMD = (function () {
         let maxMb = parseInt(mbInput && mbInput.value, 10);
         let limit = parseInt(limitInput && limitInput.value, 10);
         let zip = !!(zipInput && zipInput.checked);
+        let scope = scopeInput && scopeInput.value;
+        if (scope !== 'both' && scope !== 'video' && scope !== 'photo') scope = 'both';
         return {
           zip: zip,
           chunk: !!(chunkInput && chunkInput.checked),
@@ -1643,19 +1881,34 @@ const TMD = (function () {
           limitEnabled: !!(limitEnabledInput && limitEnabledInput.checked),
           limit: !isNaN(limit) && limit > 0 ? limit : LIMIT_DEFAULTS.bulk_scrape_limit,
           manual: !!(manualInput && manualInput.checked),
-          stream: !zip && !!(streamInput && streamInput.checked)
+          stream: !zip && !!(streamInput && streamInput.checked),
+          scope: scope
         };
       }
 
       function scanIds(seen, ids, onNewId) {
+        const add = (id) => {
+          if (!id || seen.has(id)) return;
+          seen.add(id);
+          ids.push(id);
+          if (onNewId) onNewId(id);
+        };
+        // Grid path (legacy media mosaic) - keep for possible X revert.
         document.querySelectorAll('li[role="listitem"] a[href*="/status/"]').forEach(a => {
-          let id = statusIdFromHref(a.href);
-          if (id && !seen.has(id)) {
-            seen.add(id);
-            ids.push(id);
-            if (onNewId) onNewId(id);
-          }
+          add(statusIdFromHref(a.href));
         });
+        // Feed path (new /media timeline).
+        document.querySelectorAll('article').forEach(article => {
+          add(statusIdFromArticle(article));
+        });
+      }
+
+      function getFeedScrollTargets() {
+        let layout = detectMediaLayout();
+        if (layout === 'grid') {
+          return document.querySelectorAll('li[role="listitem"]');
+        }
+        return document.querySelectorAll('[data-testid="primaryColumn"] article, main[role="main"] article, article');
       }
 
       async function downloadOneLoose(status_id, timeoutSec) {
@@ -1730,7 +1983,7 @@ const TMD = (function () {
         consider(document.querySelector('[data-testid="primaryColumn"]'));
         consider(document.querySelector('main[role="main"]'));
         consider(document.querySelector('main'));
-        let item = document.querySelector('li[role="listitem"]');
+        let item = document.querySelector('li[role="listitem"]') || document.querySelector('article');
         if (item) {
           let p = item.parentElement;
           while (p && p !== document.body) {
@@ -1787,6 +2040,140 @@ const TMD = (function () {
         );
       }
 
+      function findMediaFilterMenuItem(filter) {
+        let labels = filter === 'photo'
+          ? ['photos', 'photo', 'bilder', 'fotos', 'images']
+          : ['videos', 'video'];
+        let items = document.querySelectorAll('[role="menuitem"], [role="option"]');
+        for (let i = 0; i < items.length; i++) {
+          let el = items[i];
+          let t = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (!t || t.length > 24) continue;
+          if (labels.some(l => t === l)) return el;
+        }
+        return null;
+      }
+
+      // Profile tab is labeled "Media" until first visit; on /media it becomes
+      // "Videos"/"Photos" with aria-haspopup=menu (Videos + Photos menuitems).
+      function findMediaFilterTab() {
+        let col = document.querySelector('[data-testid="primaryColumn"]') || document;
+        let tabs = col.querySelectorAll('a[role="tab"][href*="/media"]');
+        for (let i = 0; i < tabs.length; i++) {
+          let tab = tabs[i];
+          if (tab.getAttribute('aria-haspopup') === 'menu') return tab;
+        }
+        for (let i = 0; i < tabs.length; i++) {
+          let tab = tabs[i];
+          let t = (tab.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (/^(media|videos|photos|video|photo)\b/.test(t)) return tab;
+        }
+        return (
+          document.querySelector('a[role="tab"][aria-haspopup="menu"][href*="/media"]') ||
+          document.querySelector('a[role="tab"][href*="/media"]')
+        );
+      }
+
+      async function openMediaFilterMenu() {
+        let existing = findMediaFilterMenuItem('photo') || findMediaFilterMenuItem('video');
+        if (existing) return true;
+        let tab = findMediaFilterTab();
+        if (!tab) return false;
+        // Already on /media with a plain "Media" tab (no menu yet): one click
+        // lands on the videos feed and upgrades the tab to the Videos dropdown.
+        try { tab.click(); } catch (e) { return false; }
+        let t0 = Date.now();
+        while (!abort && Date.now() - t0 < 3500) {
+          if (findMediaFilterMenuItem('photo') || findMediaFilterMenuItem('video')) return true;
+          // First click may only navigate / rename Media -> Videos; click again to open menu.
+          let upgraded = findMediaFilterTab();
+          if (upgraded && upgraded.getAttribute('aria-haspopup') === 'menu' &&
+              upgraded.getAttribute('aria-expanded') !== 'true') {
+            try { upgraded.click(); } catch (e) { /* ignore */ }
+          }
+          if (upgraded && upgraded.getAttribute('aria-expanded') === 'true') {
+            await sleep(120);
+            if (findMediaFilterMenuItem('photo') || findMediaFilterMenuItem('video')) return true;
+          }
+          await sleep(100);
+        }
+        return !!(findMediaFilterMenuItem('photo') || findMediaFilterMenuItem('video'));
+      }
+
+      async function waitForMediaContent(timeoutMs) {
+        let deadline = Date.now() + (timeoutMs || 15000);
+        while (!abort && Date.now() < deadline) {
+          if (document.querySelector('li[role="listitem"] a[href*="/status/"]') ||
+              document.querySelector('article a[href*="/status/"]')) {
+            await sleep(jitter(380));
+            return true;
+          }
+          // Empty feed still counts once the column has settled (spinner gone).
+          if (!isLoadingMore() && document.querySelector('[data-testid="primaryColumn"]')) {
+            await sleep(jitter(280));
+            if (!isLoadingMore()) return true;
+          }
+          await sleep(200);
+        }
+        return !!(
+          document.querySelector('li[role="listitem"]') ||
+          document.querySelector('article') ||
+          document.querySelector('[data-testid="primaryColumn"]')
+        );
+      }
+
+      async function switchMediaFilter(filter) {
+        if (mediaFilterMatches(filter)) return true;
+        let user = mediaPageUser();
+        let want = filter === 'photo' ? 'photo' : 'video';
+        let target = mediaFilterUrl(user, want);
+        // X puts Videos/Photos behind a profile-tab dropdown (aria-haspopup=menu).
+        try {
+          if (await openMediaFilterMenu()) {
+            let item = findMediaFilterMenuItem(want);
+            if (item) {
+              item.click();
+              let t0 = Date.now();
+              while (!abort && Date.now() - t0 < 8000) {
+                if (mediaFilterMatches(want)) break;
+                await sleep(150);
+              }
+            }
+          }
+        } catch (e) {
+          console.warn('[TMD] media filter menu', e);
+        }
+        if (!mediaFilterMatches(want) && !abort) {
+          try {
+            location.assign(target);
+          } catch (e) {
+            console.warn('[TMD] media filter navigate', e);
+          }
+        }
+        await waitForMediaContent(16000);
+        let t1 = Date.now();
+        while (!abort && Date.now() - t1 < 10000) {
+          if (mediaFilterMatches(want)) {
+            await sleep(jitter(320));
+            return true;
+          }
+          await sleep(200);
+        }
+        return mediaFilterMatches(want);
+      }
+
+      function mergeUniqueIds(primary, secondary) {
+        let seen = new Set(primary);
+        let out = primary.slice();
+        for (let i = 0; i < secondary.length; i++) {
+          let id = secondary[i];
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          out.push(id);
+        }
+        return out;
+      }
+
       async function collectIdsAuto(limit, onProgress, onNewId) {
         let seen = new Set();
         let ids = [];
@@ -1809,7 +2196,7 @@ const TMD = (function () {
           onProgress(ids.length);
           if (ids.length >= limit) break;
 
-          let items = document.querySelectorAll('li[role="listitem"]');
+          let items = getFeedScrollTargets();
           let last = items[items.length - 1];
           if (last) {
             try { last.scrollIntoView({ block: 'end', inline: 'nearest' }); } catch (e) { /* ignore */ }
@@ -1943,7 +2330,7 @@ const TMD = (function () {
           if (!onMedia) {
             if (bar) bar.style.display = 'none';
             if (fab) fab.style.display = 'none';
-            lastPath = location.pathname;
+            lastPath = location.pathname + location.search;
             return;
           }
           if (!bar) {
@@ -1958,22 +2345,37 @@ const TMD = (function () {
                   '<span class="tmd-bulk-status"></span>' +
                   '<button type="button" class="tmd-btn-ghost tmd-bulk-hide" title=""></button>' +
                 '</div>' +
+                '<div class="tmd-bulk-progress" style="display:none" aria-hidden="true">' +
+                  '<div class="tmd-bulk-progress-fill"></div>' +
+                '</div>' +
                 '<div class="tmd-bulk-opts">' +
-                  '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-manual"> <span></span></label>' +
-                  '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-stream"> <span></span></label>' +
-                  '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-limit-enabled"> <span></span></label>' +
-                  '<span class="tmd-bulk-limit-fields">' +
-                    '<label class="tmd-bulk-opt tmd-bulk-opt-num"><span></span> <input type="number" min="1" class="tmd-settings-number tmd-bulk-limit"></label>' +
-                  '</span>' +
-                  '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-zip"> <span></span></label>' +
-                  '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-chunk"> <span></span></label>' +
-                  '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-redownload"> <span></span></label>' +
-                  '<span class="tmd-bulk-chunk-fields">' +
-                    '<label class="tmd-bulk-opt tmd-bulk-opt-num"><span></span> <input type="number" min="1" class="tmd-settings-number tmd-bulk-max-files"></label>' +
-                    '<label class="tmd-bulk-opt tmd-bulk-opt-num"><span></span> <input type="number" min="1" class="tmd-settings-number tmd-bulk-max-mb"></label>' +
-                  '</span>' +
-                  '<div class="tmd-bulk-warn"></div>' +
-                  '<div class="tmd-bulk-hint"></div>' +
+                  '<div class="tmd-bulk-opts-primary">' +
+                    '<label class="tmd-bulk-opt tmd-bulk-scope-wrap"><span class="tmd-bulk-scope-label"></span> ' +
+                      '<select class="tmd-bulk-scope">' +
+                        '<option value="both"></option>' +
+                        '<option value="video"></option>' +
+                        '<option value="photo"></option>' +
+                      '</select>' +
+                    '</label>' +
+                    '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-manual"> <span></span></label>' +
+                    '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-stream"> <span></span></label>' +
+                    '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-zip"> <span></span></label>' +
+                    '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-limit-enabled"> <span></span></label>' +
+                    '<span class="tmd-bulk-limit-fields">' +
+                      '<label class="tmd-bulk-opt tmd-bulk-opt-num"><span></span> <input type="number" min="1" class="tmd-settings-number tmd-bulk-limit"></label>' +
+                    '</span>' +
+                    '<button type="button" class="tmd-btn-ghost tmd-bulk-more-toggle"></button>' +
+                  '</div>' +
+                  '<div class="tmd-bulk-opts-more" style="display:none">' +
+                    '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-chunk"> <span></span></label>' +
+                    '<span class="tmd-bulk-chunk-fields">' +
+                      '<label class="tmd-bulk-opt tmd-bulk-opt-num"><span></span> <input type="number" min="1" class="tmd-settings-number tmd-bulk-max-files"></label>' +
+                      '<label class="tmd-bulk-opt tmd-bulk-opt-num"><span></span> <input type="number" min="1" class="tmd-settings-number tmd-bulk-max-mb"></label>' +
+                    '</span>' +
+                    '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-redownload"> <span></span></label>' +
+                    '<div class="tmd-bulk-warn"></div>' +
+                    '<div class="tmd-bulk-hint"></div>' +
+                  '</div>' +
                 '</div>' +
               '</div>';
             document.body.appendChild(bar);
@@ -1990,8 +2392,12 @@ const TMD = (function () {
             stopBtn = bar.querySelector('.tmd-bulk-stop');
             hideBtn = bar.querySelector('.tmd-bulk-hide');
             statusEl = bar.querySelector('.tmd-bulk-status');
+            progressEl = bar.querySelector('.tmd-bulk-progress');
+            progressFill = bar.querySelector('.tmd-bulk-progress-fill');
             fabStatusEl = fab.querySelector('.tmd-bulk-fab-status');
             optsEl = bar.querySelector('.tmd-bulk-opts');
+            moreToggle = bar.querySelector('.tmd-bulk-more-toggle');
+            morePanel = bar.querySelector('.tmd-bulk-opts-more');
             zipInput = bar.querySelector('.tmd-bulk-zip');
             chunkInput = bar.querySelector('.tmd-bulk-chunk');
             redownloadInput = bar.querySelector('.tmd-bulk-redownload');
@@ -2004,23 +2410,58 @@ const TMD = (function () {
             chunkFields = bar.querySelector('.tmd-bulk-chunk-fields');
             manualInput = bar.querySelector('.tmd-bulk-manual');
             streamInput = bar.querySelector('.tmd-bulk-stream');
+            scopeInput = bar.querySelector('.tmd-bulk-scope');
+            scopeWrap = bar.querySelector('.tmd-bulk-scope-wrap');
             startBtn.onclick = () => TMD.bulk.start();
             stopBtn.onclick = () => TMD.bulk.stop();
             hideBtn.onclick = () => setCollapsed(true);
             fab.onclick = () => {
               setCollapsed(false);
             };
+            (async () => {
+              let moreOpen = await GM_getValue('bulk_bar_more_open', false);
+              const applyMore = () => {
+                if (!morePanel || !moreToggle) return;
+                morePanel.style.display = moreOpen ? '' : 'none';
+                moreToggle.textContent = moreOpen
+                  ? (lang.bulk.more_hide || 'Less options')
+                  : (lang.bulk.more_show || 'More for this run');
+                moreToggle.setAttribute('aria-expanded', moreOpen ? 'true' : 'false');
+              };
+              applyMore();
+              moreToggle.onclick = () => {
+                moreOpen = !moreOpen;
+                GM_setValue('bulk_bar_more_open', moreOpen);
+                applyMore();
+              };
+            })();
             zipInput.onchange = syncOptUi;
             chunkInput.onchange = syncOptUi;
             limitEnabledInput.onchange = syncOptUi;
             manualInput.onchange = syncOptUi;
             streamInput.onchange = syncOptUi;
+            if (scopeInput) {
+              scopeInput.onchange = () => {
+                GM_setValue('bulk_media_scope', scopeInput.value);
+                syncOptUi();
+              };
+            }
           }
           stopBtn.textContent = lang.bulk.stop;
           hideBtn.textContent = lang.bulk.hide;
           hideBtn.title = lang.bulk.hide_title;
           fab.title = lang.bulk.show_title;
           fab.setAttribute('aria-label', lang.bulk.show_title);
+          if (scopeWrap && scopeInput) {
+            let scopeLabel = scopeWrap.querySelector('.tmd-bulk-scope-label');
+            if (scopeLabel) scopeLabel.textContent = lang.bulk.scope || 'Media';
+            let optBoth = scopeInput.querySelector('option[value="both"]');
+            let optVideo = scopeInput.querySelector('option[value="video"]');
+            let optPhoto = scopeInput.querySelector('option[value="photo"]');
+            if (optBoth) optBoth.textContent = lang.bulk.scope_both || 'Both';
+            if (optVideo) optVideo.textContent = lang.bulk.scope_video || 'Videos';
+            if (optPhoto) optPhoto.textContent = lang.bulk.scope_photo || 'Photos';
+          }
           bar.querySelector('.tmd-bulk-manual + span').textContent = lang.dialog.bulk_manual_scroll;
           bar.querySelector('.tmd-bulk-stream + span').textContent = lang.dialog.bulk_stream_download;
           bar.querySelector('.tmd-bulk-limit-enabled + span').textContent = lang.dialog.bulk_scrape_limit_enabled;
@@ -2031,14 +2472,21 @@ const TMD = (function () {
           bar.querySelector('.tmd-bulk-max-files').previousElementSibling.textContent = lang.dialog.bulk_zip_max_files;
           bar.querySelector('.tmd-bulk-max-mb').previousElementSibling.textContent = lang.dialog.bulk_zip_max_mb;
           warnEl.textContent = lang.dialog.bulk_zip_unchunked_warn;
-          if (!running && (lastPath !== location.pathname || !zipInput.dataset.ready)) {
-            if (lastPath !== location.pathname) setStatus('');
+          if (moreToggle && morePanel) {
+            let moreOpen = morePanel.style.display !== 'none';
+            moreToggle.textContent = moreOpen
+              ? (lang.bulk.more_hide || 'Less options')
+              : (lang.bulk.more_show || 'More for this run');
+          }
+          let pathKey = location.pathname + location.search;
+          if (!running && (lastPath !== pathKey || !zipInput.dataset.ready)) {
+            if (lastPath !== pathKey) setStatus('');
             loadOptDefaults();
             zipInput.dataset.ready = '1';
           } else {
             syncOptUi();
           }
-          lastPath = location.pathname;
+          lastPath = pathKey;
           applyCollapsed();
         },
         toggleFromMenu: async function () {
@@ -2081,7 +2529,14 @@ const TMD = (function () {
             let limit = limitEnabled
               ? Math.min(opts.limit || LIMIT_DEFAULTS.bulk_scrape_limit, HARD_CAP)
               : HARD_CAP;
+            let collectPass = 'current'; // current | video | photo
             let collectStatus = (n) => {
+              if (collectPass === 'video') {
+                return (lang.bulk.pass_videos || 'Videos… {n} found').replace('{n}', String(n));
+              }
+              if (collectPass === 'photo') {
+                return (lang.bulk.pass_photos || 'Photos… {n} found').replace('{n}', String(n));
+              }
               if (opts.manual) {
                 return limitEnabled
                   ? lang.bulk.watching.replace('{n}', String(n)).replace('{limit}', String(limit))
@@ -2113,6 +2568,11 @@ const TMD = (function () {
                   .replace('{total}', String(streamTotal))
                   .replace('{failed}', String(streamFailed))
                   .replace('{queued}', String(streamQueue.length));
+                setProgress(streamDone, streamTotal || 0, 'download');
+              } else if (limitEnabled) {
+                setProgress(foundCount, limit, 'collect');
+              } else {
+                setProgress(0, 0);
               }
               setStatus(line);
               if (opts.manual) updateStartLabel(foundCount);
@@ -2175,15 +2635,63 @@ const TMD = (function () {
               }
             })();
 
-            let ids = opts.manual
-              ? await collectIdsManual(limit, (n) => {
-                  foundCount = n;
-                  refreshStatus();
-                }, onNewId)
-              : await collectIdsAuto(limit, (n) => {
+            const runCollectOnce = async (passLimit) => {
+              if (opts.manual) {
+                return await collectIdsManual(passLimit, (n) => {
                   foundCount = n;
                   refreshStatus();
                 }, onNewId);
+              }
+              return await collectIdsAuto(passLimit, (n) => {
+                foundCount = n;
+                refreshStatus();
+              }, onNewId);
+            };
+
+            let layout = detectMediaLayout();
+            let scope = opts.scope || 'both';
+            let ids = [];
+
+            if (layout === 'grid' || opts.manual) {
+              // Grid: single collect. Manual feed: current filter only (no dual-pass).
+              collectPass = 'current';
+              ids = await runCollectOnce(limit);
+            } else if (scope === 'video' || scope === 'photo') {
+              collectPass = scope;
+              setStatus(collectStatus(0));
+              await switchMediaFilter(scope);
+              if (!abort) ids = await runCollectOnce(limit);
+            } else {
+              // Feed + Both: videos then photos, merge unique (videos first).
+              collectPass = 'video';
+              foundCount = 0;
+              setStatus(collectStatus(0));
+              await switchMediaFilter('video');
+              let videoIds = abort ? [] : await runCollectOnce(limit);
+              if (abort) {
+                ids = videoIds;
+              } else {
+                let remaining = Math.max(0, limit - videoIds.length);
+                collectPass = 'photo';
+                foundCount = videoIds.length;
+                setStatus(collectStatus(foundCount));
+                await switchMediaFilter('photo');
+                let photoIds = [];
+                if (!abort && remaining > 0) {
+                  // Progress shows combined count during photo pass.
+                  photoIds = await collectIdsAuto(remaining, (n) => {
+                    foundCount = videoIds.length + n;
+                    refreshStatus();
+                  }, onNewId);
+                } else if (!abort) {
+                  foundCount = videoIds.length;
+                  refreshStatus();
+                }
+                ids = mergeUniqueIds(videoIds, photoIds);
+                foundCount = ids.length;
+                refreshStatus();
+              }
+            }
 
             collectDone = true;
             kickStream();
@@ -2238,6 +2746,7 @@ const TMD = (function () {
                 + (nextQueue.length || (persist && queue.length - i > 0)
                   ? ' - ' + (lang.bulk.retrying || '{n} to retry').replace('{n}', String(nextQueue.length + (queue.length - i - 1)))
                   : ''));
+              setProgress(done, targets.length, 'download');
               try {
                 let ok = await downloadOneLoose(status_id, timeoutSec);
                 if (ok) done += 1;
@@ -2328,8 +2837,10 @@ const TMD = (function () {
                 .replace('{n}', partNum)
                 .replace('{pct}', String(pct))
                 .replace('{files}', fileCount));
+              setProgress(pct, 100, 'zip');
             });
             setStatus(lang.bulk.zip_saving.replace('{n}', partNum));
+            setProgress(100, 100, 'zip');
             await TMD.saveBlob(new Blob([bytes], {type: 'application/zip'}), name);
             await Promise.all(toMark.map(id => TMD.markDownloaded(id)));
             done += toMark.length;
@@ -2350,6 +2861,7 @@ const TMD = (function () {
               base += ' - ' + (lang.bulk.retrying || '{n} to retry').replace('{n}', String(left));
             }
             setStatus(extra ? (base + ' - ' + extra) : base);
+            setProgress(packed, targets.length, 'download');
           };
 
           const fetchBufferRetry = async (url) => {
@@ -2639,15 +3151,22 @@ const TMD = (function () {
       en: {
         download: 'Download', completed: 'Download Completed', settings: 'Settings',
         dialog: {
-          title: 'Download Settings', save: 'Save', save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', show_sensitive: 'Always show sensitive content', pattern: 'File Name Pattern',
-          limits_section: 'Download limits', download_max_threads: 'Concurrent downloads', download_max_retries: 'Retries per file', download_throttle_after: 'Slow down after N errors', download_throttle_after_hint: 'After this many download errors, concurrency drops to 1.', download_recover_after: 'Restore speed after N successes', download_recover_after_hint: 'After this many successful downloads in a row, concurrency returns to normal.', download_timeout_sec: 'Download timeout (seconds)', download_timeout_sec_hint: 'Give up on a hung download/fetch after this many seconds so the bulk run can continue.', bulk_hard_cap: 'Max items per bulk run', zip_fetch_concurrency: 'ZIP fetch concurrency', zip_fetch_concurrency_hint: 'How many tweets to resolve/fetch in parallel while building ZIPs. Higher is faster; too high may rate-limit.', bulk_persist_retry: 'Keep retrying until done', bulk_persist_retry_hint: 'Soft failures (timeouts, rate limits) are retried with backoff until they succeed or you press Stop. Deleted/missing media is still skipped. Turn off to finish with whatever succeeded after normal retries.', cross_tab_sync: 'Coordinate across tabs', cross_tab_sync_hint: 'Share download/fetch limits across open X tabs. Prevents two media-page bulk runs from each using full concurrency. Status shows other active tabs.',
-          bulk_section: 'Bulk media page', bulk_zip: 'Download as ZIP', bulk_zip_chunk: 'Split ZIP into chunks', bulk_zip_unchunked_warn: 'One very large ZIP uses more RAM while packing. Prefer chunks on low-memory machines.', bulk_zip_max_files: 'Max files per ZIP', bulk_zip_max_mb: 'Max MB per ZIP', bulk_scrape_limit_enabled: 'Limit scrape count', bulk_scrape_limit: 'Scrape limit', bulk_redownload: 'Also re-download already completed', bulk_manual_scroll: 'I\'ll scroll myself', bulk_stream_download: 'Download while scrolling', bulk_stream_download_hint: 'Loose downloads only. Starts saving as soon as media is found during auto/manual scroll. Hidden when ZIP is on.'
+          title: 'Download Settings', save: 'Save',
+          tab_options: 'Options', tab_history: 'History',
+          general_section: 'General',
+          save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', show_sensitive: 'Always show sensitive content', pattern: 'File Name Pattern',
+          limits_section: 'Speed & retries', download_max_threads: 'Concurrent downloads', download_max_retries: 'Retries per file', download_throttle_after: 'Slow down after N errors', download_throttle_after_hint: 'After this many download errors, concurrency drops to 1.', download_recover_after: 'Restore speed after N successes', download_recover_after_hint: 'After this many successful downloads in a row, concurrency returns to normal.', download_timeout_sec: 'Download timeout (seconds)', download_timeout_sec_hint: 'Give up on a hung download/fetch after this many seconds so the bulk run can continue.', bulk_hard_cap: 'Max items per bulk run', zip_fetch_concurrency: 'ZIP fetch concurrency', zip_fetch_concurrency_hint: 'How many tweets to resolve/fetch in parallel while building ZIPs. Higher is faster; too high may rate-limit.', bulk_persist_retry: 'Keep retrying until done', bulk_persist_retry_hint: 'Soft failures (timeouts, rate limits) are retried with backoff until they succeed or you press Stop. Deleted/missing media is still skipped. Turn off to finish with whatever succeeded after normal retries.', cross_tab_sync: 'Coordinate across tabs', cross_tab_sync_hint: 'Share download/fetch limits across open X tabs. Prevents two media-page bulk runs from each using full concurrency. Status shows other active tabs.',
+          bulk_section: 'Bulk defaults', bulk_defaults_hint: 'Defaults for the media-page bulk bar.', bulk_zip: 'Download as ZIP', bulk_zip_chunk: 'Split ZIP into chunks', bulk_zip_unchunked_warn: 'One very large ZIP uses more RAM while packing. Prefer chunks on low-memory machines.', bulk_zip_max_files: 'Max files per ZIP', bulk_zip_max_mb: 'Max MB per ZIP', bulk_scrape_limit_enabled: 'Limit scrape count', bulk_scrape_limit: 'Scrape limit', bulk_redownload: 'Also re-download already completed', bulk_manual_scroll: 'I\'ll scroll myself', bulk_stream_download: 'Download while scrolling', bulk_stream_download_hint: 'Loose downloads only. Starts saving as soon as media is found during auto/manual scroll. Hidden when ZIP is on.',
+          history_search: 'Search status ID…', history_showing: 'Showing {from}-{to} of {total}', history_page: 'Page {n} / {pages}', history_prev: 'Prev', history_next: 'Next', history_open: 'Open', history_remove: 'Remove', history_empty: 'No download history yet.', history_empty_filter: 'No matching IDs.', history_export: 'Export', history_import: 'Import', history_replace: 'Replace all…', history_replace_confirm: 'Replace all download history with the imported file? This cannot be undone.', history_import_error: 'Import failed: file must be a JSON array of status ID strings.'
         },
         bulk: {
           menu: 'Bulk download media page', start: 'Download all', watch: 'Watch while I scroll', download_found: 'Download {n} found', finish_scroll: 'Done scrolling ({n} found)', stop: 'Stop', need_media: 'Open a profile Media tab first.',
           hide: 'Hide', hide_title: 'Hide bulk panel', show: 'Bulk download', show_title: 'Show bulk download panel',
+          more_show: 'More for this run', more_hide: 'Less options',
+          scope: 'Media', scope_both: 'Both', scope_video: 'Videos', scope_photo: 'Photos',
+          pass_videos: 'Videos… {n} found', pass_photos: 'Photos… {n} found',
           opts_hint: 'These options apply to this run only. Defaults come from Settings.',
-          opts_hint_manual: 'Scroll until you reach the bottom (or your limit). The count updates live - then click Download N found.',
+          opts_hint_manual: 'Scroll until you reach the bottom (or your limit). The count updates live - then click Download N found. Manual mode collects the current media filter only.',
           opts_hint_stream: 'Loose mode: downloads start as items are found while scrolling. Click Done scrolling when finished (manual), or wait for auto-scroll to end.',
           redownload_confirm: 'Re-download is on. Previously completed tweets will be fetched again. Continue?',
           scrolling: 'Scrolling… {n}/{limit} found', scrolling_unlimited: 'Scrolling… {n} found',
@@ -2694,10 +3213,22 @@ const TMD = (function () {
 .tmd-tag {appearance: none; cursor: pointer; display: inline-flex; align-items: center; background: #202327; color: #e7e9ea; padding: 5px 10px; border-radius: 999px; border: 1px solid #2f3336; font: 600 12px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin: 0;}
 .tmd-tag:hover {border-color: #1d9bf0; color: #1d9bf0; background: rgba(29,155,240,0.08);}
 .tmd-settings-backdrop {position: fixed; inset: 0; z-index: 10000; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(0,0,0,0.65); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: #e7e9ea;}
-.tmd-settings {width: min(560px, 100%); max-height: min(90vh, 720px); overflow: auto; background: #16181c; border: 1px solid #2f3336; border-radius: 16px; box-shadow: 0 24px 80px rgba(0,0,0,0.55); color: #e7e9ea;}
-.tmd-settings-header {display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 20px; border-bottom: 1px solid #2f3336; position: sticky; top: 0; background: #16181c; z-index: 1;}
+.tmd-settings {width: min(640px, 100%); max-height: min(92vh, 820px); overflow: auto; background: #16181c; border: 1px solid #2f3336; border-radius: 16px; box-shadow: 0 24px 80px rgba(0,0,0,0.55); color: #e7e9ea;}
+.tmd-settings-header {display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 20px 12px; border-bottom: 0; position: sticky; top: 0; background: #16181c; z-index: 2;}
 .tmd-settings-title {margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; color: #e7e9ea;}
-.tmd-settings-section {margin: 16px 20px; padding: 4px 0; border: 1px solid #2f3336; border-radius: 12px; background: #0f1419;}
+.tmd-settings-tabs {display: flex; gap: 4px; padding: 0 20px 12px; position: sticky; top: 58px; background: #16181c; z-index: 2; border-bottom: 1px solid #2f3336;}
+.tmd-settings-tab {appearance: none; border: 0; cursor: pointer; background: transparent; color: #71767b; font: 600 14px/1.2 system-ui, -apple-system, sans-serif; padding: 8px 14px; border-radius: 999px;}
+.tmd-settings-tab:hover {color: #e7e9ea; background: rgba(231,233,234,0.06);}
+.tmd-settings-tab.active {color: #fff; background: #1d9bf0;}
+.tmd-settings-page {padding-bottom: 8px;}
+.tmd-settings-section {margin: 16px 20px; padding: 0; border: 1px solid #2f3336; border-radius: 12px; background: #0f1419; overflow: hidden;}
+.tmd-settings-section-head {appearance: none; width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; padding: 12px 16px; border: 0; background: transparent; color: #71767b; font: 600 12px/1.2 system-ui, -apple-system, sans-serif; text-transform: uppercase; letter-spacing: 0.04em; cursor: pointer; text-align: left;}
+.tmd-settings-section-head-static {cursor: default; opacity: 1;}
+.tmd-settings-section-head:not(.tmd-settings-section-head-static):hover {color: #e7e9ea;}
+.tmd-settings-section-title {color: inherit;}
+.tmd-settings-section-chevron {color: #71767b; font-size: 12px;}
+.tmd-settings-section-body {border-top: 1px solid #2f3336;}
+.tmd-settings-hint {padding: 10px 16px 0; font-size: 12px; line-height: 1.4; color: #71767b;}
 .tmd-settings-row {display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; cursor: pointer;}
 .tmd-settings-row + .tmd-settings-row {border-top: 1px solid #2f3336;}
 .tmd-settings-label {font-size: 15px; font-weight: 500; color: #e7e9ea;}
@@ -2709,6 +3240,18 @@ const TMD = (function () {
 .tmd-settings-textarea {display: block; width: calc(100% - 32px); margin: 0 16px 12px; box-sizing: border-box; min-height: 96px; resize: vertical; border: 1px solid #2f3336; border-radius: 10px; background: #000; color: #e7e9ea; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 12px 14px; outline: none;}
 .tmd-settings-textarea:focus {border-color: #1d9bf0; box-shadow: 0 0 0 1px #1d9bf0;}
 .tmd-settings-tags {display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 16px;}
+.tmd-history-toolbar {display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 16px 20px 8px;}
+.tmd-history-search {flex: 1 1 180px; min-width: 140px; box-sizing: border-box; border: 1px solid #2f3336; border-radius: 8px; background: #000; color: #e7e9ea; font: 13px/1.2 system-ui, -apple-system, sans-serif; padding: 8px 10px; outline: none;}
+.tmd-history-search:focus {border-color: #1d9bf0;}
+.tmd-history-meta {flex: 1 1 auto; font-size: 12px; color: #71767b;}
+.tmd-history-actions {display: flex; flex-wrap: wrap; gap: 4px; align-items: center;}
+.tmd-history-list {margin: 0 20px 8px; border: 1px solid #2f3336; border-radius: 12px; background: #0f1419; max-height: 360px; overflow: auto;}
+.tmd-history-row {display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #2f3336;}
+.tmd-history-row:last-child {border-bottom: 0;}
+.tmd-history-id {flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #e7e9ea;}
+.tmd-history-empty {padding: 24px 16px; text-align: center; color: #71767b; font-size: 13px;}
+.tmd-history-pager {display: flex; align-items: center; justify-content: center; gap: 12px; padding: 8px 20px 16px;}
+.tmd-history-page-label {font-size: 12px; color: #71767b;}
 .tmd-switch {appearance: none; width: 42px; height: 24px; margin: 0; border-radius: 999px; background: #333639; border: 0; position: relative; cursor: pointer; transition: background 0.15s ease; flex-shrink: 0;}
 .tmd-switch::after {content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform 0.15s ease;}
 .tmd-switch:checked {background: #1d9bf0;}
@@ -2720,9 +3263,17 @@ const TMD = (function () {
 .tmd-bulk-status {flex: 1; min-width: 0; color: #71767b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;}
 .tmd-bulk-hide {flex-shrink: 0; color: #71767b !important;}
 .tmd-bulk-hide:hover {color: #e7e9ea !important;}
-.tmd-bulk-opts {display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding-top: 8px; border-top: 1px solid #2f3336;}
+.tmd-bulk-progress {display: none; width: 100%; height: 4px; border-radius: 999px; background: #2f3336; overflow: hidden;}
+.tmd-bulk-progress-fill {height: 100%; width: 0%; background: #1d9bf0; border-radius: 999px; transition: width 0.2s ease;}
+.tmd-bulk-opts {display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid #2f3336;}
+.tmd-bulk-opts-primary, .tmd-bulk-opts-more {display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;}
+.tmd-bulk-opts-more {padding-top: 6px; border-top: 1px dashed #2f3336;}
+.tmd-bulk-more-toggle {margin-left: auto;}
 .tmd-bulk-opt {display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: #e7e9ea; font-weight: 500; user-select: none;}
 .tmd-bulk-opt input[type="checkbox"] {accent-color: #1d9bf0; width: 15px; height: 15px; margin: 0;}
+.tmd-bulk-scope-wrap {gap: 8px;}
+.tmd-bulk-scope {appearance: none; border: 1px solid #2f3336; border-radius: 8px; background: #000; color: #e7e9ea; font: 13px/1.2 system-ui, -apple-system, sans-serif; padding: 5px 28px 5px 10px; outline: none; cursor: pointer; background-image: url("data:image/svg+xml;charset=utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2212%22 height=%2212%22 viewBox=%220 0 24 24%22><path d=%22M6 9l6 6 6-6%22 fill=%22none%22 stroke=%22%2371767b%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/></svg>"); background-repeat: no-repeat; background-position: right 8px center;}
+.tmd-bulk-scope:focus {border-color: #1d9bf0;}
 .tmd-bulk-opt-num {gap: 8px;}
 .tmd-bulk-opt-num .tmd-settings-number {width: 72px;}
 .tmd-bulk-chunk-fields, .tmd-bulk-limit-fields {display: inline-flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;}
