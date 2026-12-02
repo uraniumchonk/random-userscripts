@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name        Twitter Media Downloader
+// @name        Twitter Media Downloader (2026_12_02_new_front_fix)
 // @description Save Video/Photo by One-Click.
-// @version     2.11
+// @version     3
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
@@ -47,6 +47,7 @@ const TMD = (function () {
   function statusIdFromArticle(article) {
     if (!article) return null;
     let time = article.querySelector('a[href*="/status/"] time') || article.querySelector('time');
+    if (time && time.closest('article') !== article) time = null;
     if (time) {
       let timeLink = time.closest('a[href*="/status/"]');
       let id = statusIdFromHref(timeLink && timeLink.href);
@@ -56,6 +57,8 @@ const TMD = (function () {
     for (let i = 0; i < anchors.length; i++) {
       let a = anchors[i];
       if (a.closest('[data-testid="quoteTweet"]')) continue;
+      // x-web (2026-11+): quoted posts are nested <article>s.
+      if (a.closest('article') !== article) continue;
       let href = a.getAttribute('href') || '';
       if (/\/status\/\d+\/(analytics|likes|retweets|quotes|photo|video)/.test(href)) {
         let id = statusIdFromHref(href);
@@ -667,19 +670,38 @@ const TMD = (function () {
             detectScheduled = false;
             let nodes = detectPending;
             detectPending = [];
-            nodes.forEach(node => self.detect(node));
+            let seen = new Set();
+            nodes.forEach(node => self.detect(node, seen));
             self.bulk.ensureBar();
           });
         }
       });
       observer.observe(document.body, {childList: true, subtree: true});
+      // x-web is server-rendered: posts already exist before we run and static ones never
+      // mutate again, so scan what's there now and keep a cheap periodic sweep as safety net
+      // (catches React re-renders that replace the action bar without touching our node).
+      const sweep = () => {
+        let seen = new Set();
+        document.querySelectorAll('article').forEach(a => self.detect(a, seen));
+      };
+      sweep();
+      setInterval(() => { if (!document.hidden) sweep(); }, 1500);
       this.bulk.ensureBar();
       GM_registerMenuCommand(lang.bulk.menu, () => this.bulk.toggleFromMenu());
     },
-    detect: function(node) {
+    detect: function(node, seen) {
       if (!node || node.nodeType !== 1) return;
-      let article = node.tagName === 'ARTICLE' && node || node.tagName === 'DIV' && (node.querySelector('article') || node.closest('article'));
-      if (article) this.addButtonTo(article);
+      if (node.classList && node.classList.contains('tmd-down')) return;
+      seen = seen || new Set();
+      let articles = [];
+      // Every ancestor article (inner one may be a quoted post) + descendants.
+      for (let a = node.closest('article'); a; a = a.parentElement && a.parentElement.closest('article')) articles.push(a);
+      if (node.querySelectorAll) node.querySelectorAll('article').forEach(a => articles.push(a));
+      articles.forEach(a => {
+        if (seen.has(a)) return;
+        seen.add(a);
+        this.addButtonTo(a);
+      });
       let listitems = [];
       if (node.tagName === 'LI' && node.getAttribute('role') === 'listitem') {
         listitems.push(node);
@@ -693,109 +715,121 @@ const TMD = (function () {
       if (listitems.length) this.addButtonToMedia(listitems);
     },
     addButtonTo: function (article) {
-      if (article.dataset.detected) return;
+      // x-web (2026-11+): Tailwind DOM, no data-testid, React re-renders the action bar freely.
+      // So: never mark an article as "done" permanently - re-check on every mutation and
+      // re-inject the button whenever React wiped it.
+      let own = el => el.closest('article') === article;
+      let groups = Array.from(article.querySelectorAll('div[role="group"], ul.tweet-actions, ul.tweet-detail-actions')).filter(own);
+      let btn_group = groups.find(g => g.querySelector('button[data-engagement-action="share"], use[href^="#icon-share"]')) || groups[groups.length - 1];
+      if (!btn_group) return; // quoted post / not rendered yet
       let lightbox = location.pathname.match(/\/status\/(\d+)\/(photo|video)\/(\d+)/);
       let pathStatus = location.pathname.match(/\/status\/(\d+)/);
       let inLightboxDialog = !!(lightbox && article.closest('[role="dialog"], [aria-modal="true"]'));
-      let media_selector = [
-        'a[href*="/photo/1"]',
-        'div[role="progressbar"]',
-        'button[data-testid="playButton"]',
-        'a[href="/settings/content_you_see"]', //hidden content
-        'div.media-image-container', // for tweetdeck
-        'div.media-preview-container', // for tweetdeck
-        'div[aria-labelledby]>div:first-child>div[role="button"][tabindex="0"]', //for audio (experimental)
-        '[data-testid="tweetPhoto"]',
-        '[data-testid="videoPlayer"]',
-        '[data-testid="videoComponent"]'
-      ];
-      // Ignore media that only lives inside a quoted tweet (deleted quote, etc.).
-      let mediaNodes = article.querySelectorAll(media_selector.join(','));
-      let media = null;
-      for (let i = 0; i < mediaNodes.length; i++) {
-        if (!mediaNodes[i].closest('[data-testid="quoteTweet"]')) {
-          media = mediaNodes[i];
-          break;
-        }
-      }
       let status_id = statusIdFromArticle(article);
-      // On /status/{id} (and lightbox), never use a nested quote's id for the focused tweet.
       if (pathStatus) {
         if (inLightboxDialog) {
-          if (status_id && status_id !== pathStatus[1]) {
-            article.dataset.detected = 'true';
-            return;
-          }
+          if (status_id && status_id !== pathStatus[1]) return;
           status_id = pathStatus[1];
-        } else if (status_id === pathStatus[1] || !status_id) {
+        } else if (!status_id) {
           status_id = pathStatus[1];
         }
       }
-        let btn_group = article.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions');
-      // Photo/video lightbox: player is often outside the article; actions/share still live here.
-      if (!media && lightbox && status_id === lightbox[1]) {
-        media = btn_group || article.querySelector('div[role="group"]');
-      }
-      if (!media) {
-        // Lightbox side panel may mount before actions exist; retry on later mutations.
-        if (inLightboxDialog) return;
-        article.dataset.detected = 'true';
+      if (!status_id) return;
+
+      let existing = article.querySelector('.tmd-down.tmd-action');
+      if (existing && existing.dataset.statusId === status_id && btn_group.contains(existing)) {
+        this.addImageButtons(article, status_id);
         return;
       }
-      if (!status_id) status_id = pathStatus && pathStatus[1];
-      if (!status_id) {
-        if (inLightboxDialog) return;
-        article.dataset.detected = 'true';
-        return;
-      }
-      if (!btn_group) {
-        if (inLightboxDialog) return;
-        return;
-      }
-      let btn_share = Array.from(btn_group.querySelectorAll(':scope>div>div, li.tweet-action-item>a, li.tweet-detail-action-item>a')).pop();
+      // Virtualized list may recycle the node for another post: drop stale buttons.
+      article.querySelectorAll('.tmd-down.tmd-action, .tmd-down.tmd-img').forEach(b => { if (own(b)) b.remove(); });
+
+      let media_selector = [
+        'a[href*="/photo/"]',
+        'a[href*="/video/"]',
+        'video',
+        'div[role="progressbar"]',
+        'a[href="/settings/content_you_see"]', //hidden content
+        '[data-testid="tweetPhoto"]',
+        '[data-testid="videoPlayer"]',
+        '[data-testid="videoComponent"]',
+        'button[data-testid="playButton"]'
+      ];
+      // Ignore media that only lives inside a quoted post.
+      let media = Array.from(article.querySelectorAll(media_selector.join(','))).find(n => own(n) && !n.closest('[data-testid="quoteTweet"]'));
+      if (!media && lightbox && status_id === lightbox[1]) media = btn_group;
+      if (!media) return; // media may mount later; the observer will call us again
+
+      let btn_share = btn_group.querySelector('button[data-engagement-action="share"]');
       if (!btn_share) {
-        if (inLightboxDialog) return;
-        return;
+        let use = btn_group.querySelector('use[href^="#icon-share"]');
+        btn_share = use && use.closest('button');
       }
-      btn_share = btn_share.parentNode;
-        let btn_down = btn_share.cloneNode(true);
-      let btn_el = btn_down.querySelector('button');
-      if (btn_el) btn_el.removeAttribute('disabled');
-        if (is_tweetdeck) {
-          btn_down.firstElementChild.innerHTML = '<svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + this.svg + '</svg>';
-          btn_down.firstElementChild.removeAttribute('rel');
-        btn_down.classList.replace('pull-left', 'pull-right');
-        } else {
+      if (!btn_share) btn_share = Array.from(btn_group.querySelectorAll('button')).pop();
+      let btn_down;
+      if (btn_share) {
+        btn_down = btn_share.cloneNode(true);
+        ['id', 'aria-haspopup', 'aria-expanded', 'aria-controls', 'data-slot', 'data-engagement-action', 'data-state', 'disabled']
+          .forEach(a => btn_down.removeAttribute(a));
+        btn_down.setAttribute('type', 'button');
         let svg = btn_down.querySelector('svg');
-        if (svg) svg.innerHTML = this.svg;
+        if (svg) {
+          svg.innerHTML = this.svg;
+          svg.setAttribute('viewBox', '0 0 24 24');
+          svg.removeAttribute('aria-label');
+        } else {
+          btn_down.innerHTML = '<svg viewBox="0 0 24 24" width="1em" height="1em" style="width:18.75px;height:18.75px">' + this.svg + '</svg>';
         }
+      } else {
+        btn_down = document.createElement('button');
+        btn_down.type = 'button';
+        btn_down.innerHTML = '<svg viewBox="0 0 24 24" width="18.75" height="18.75">' + this.svg + '</svg>';
+      }
+      btn_down.classList.add('tmd-down', 'tmd-action');
       let is_exist = historyHas(status_id);
-        this.status(btn_down, 'tmd-down');
-        this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
+      this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
+      btn_down.setAttribute('aria-label', lang.download);
       btn_down.dataset.statusId = status_id;
-        btn_group.insertBefore(btn_down, btn_share.nextSibling);
-        btn_down.onclick = () => this.click(btn_down, status_id, is_exist);
-      article.dataset.detected = 'true';
-        if (show_sensitive) {
-          let btn_show = article.querySelector('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span');
-          if (btn_show) btn_show.click();
+      btn_down.addEventListener('click', e => {
+        // The whole post is wrapped in div[role=link]; don't let the click navigate.
+        e.preventDefault();
+        e.stopPropagation();
+        this.click(btn_down, status_id, historyHas(status_id));
+      });
+      if (btn_share && btn_share.parentNode) {
+        btn_share.parentNode.insertBefore(btn_down, btn_share.nextSibling);
+      } else {
+        btn_group.appendChild(btn_down);
       }
-      let imgs = article.querySelectorAll('a[href*="/photo/"]');
-      if (imgs.length > 1) {
-        imgs.forEach(img => {
-          let index = img.href.split('/status/').pop().split('/').pop();
-          let btn_img = document.createElement('div');
-          btn_img.innerHTML = overlayButtonHtml(this.svg);
-          btn_img.classList.add('tmd-down', 'tmd-img');
-          btn_img.dataset.statusId = status_id;
-          this.status(btn_img, 'download');
-          img.parentNode.appendChild(btn_img);
-          btn_img.onclick = e => {
-            e.preventDefault();
-            this.click(btn_img, status_id, is_exist, index);
-          };
+      if (show_sensitive && !article.dataset.tmdShown) {
+        article.dataset.tmdShown = 'true';
+        let btn_show = article.querySelector('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span');
+        if (btn_show) btn_show.click();
+      }
+      this.addImageButtons(article, status_id);
+    },
+    addImageButtons: function (article, status_id) {
+      let imgs = Array.from(article.querySelectorAll('a[href*="/photo/"]')).filter(a => a.closest('article') === article);
+      if (imgs.length < 2) return;
+      imgs.forEach(img => {
+        let parent = img.parentNode;
+        if (!parent) return;
+        let old = parent.querySelector(':scope > .tmd-img');
+        if (old && old.dataset.statusId === status_id) return;
+        if (old) old.remove();
+        let index = img.href.split('/status/').pop().split('/').pop();
+        let btn_img = document.createElement('div');
+        btn_img.innerHTML = overlayButtonHtml(this.svg);
+        btn_img.classList.add('tmd-down', 'tmd-img');
+        btn_img.dataset.statusId = status_id;
+        this.status(btn_img, 'download');
+        parent.appendChild(btn_img);
+        btn_img.addEventListener('click', e => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.click(btn_img, status_id, historyHas(status_id), index);
         });
-      }
+      });
     },
     addButtonToMedia: function(listitems) {
       listitems.forEach(li => {
@@ -1899,6 +1933,7 @@ const TMD = (function () {
         });
         // Feed path (new /media timeline).
         document.querySelectorAll('article').forEach(article => {
+          if (article.parentElement && article.parentElement.closest('article')) return; // quoted post
           add(statusIdFromArticle(article));
         });
       }
@@ -3242,6 +3277,9 @@ const TMD = (function () {
     },
     css: `
 .tmd-down {margin-left: 12px; order: 99;}
+.tmd-down.tmd-action {margin-left: 0; cursor: pointer;}
+.tmd-down.tmd-action:hover {color: rgba(29, 161, 242, 1.0);}
+.tmd-img {z-index: 20;}
 .tmd-down:hover > div > div > div > div {color: rgba(29, 161, 242, 1.0);}
 .tmd-down:hover > div > div > div > div > div {background-color: rgba(29, 161, 242, 0.1);}
 .tmd-down:active > div > div > div > div > div {background-color: rgba(29, 161, 242, 0.2);}
